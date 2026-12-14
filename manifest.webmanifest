@@ -1,0 +1,21 @@
+{
+  "name": "Nova Spire × Pixel Fluid Core",
+  "short_name": "Nova Spire",
+  "description": "A native-feeling browser console for fluid simulation, telemetry, and evidence inspection.",
+  "id": "./",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#07131f",
+  "theme_color": "#54e6e2",
+  "categories": ["science", "simulation", "productivity"],
+  "icons": [
+    {
+      "src": "icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

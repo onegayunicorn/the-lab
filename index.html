@@ -1,0 +1,906 @@
+<!DOCTYPE html><html lang="en" dir="ltr"><head><link rel="preload" href="_miniapp/i18n/manifest.json" as="fetch" type="application/json" crossorigin="anonymous">
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#07131f">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Nova Spire">
+  <title data-i18n="app.documentTitle">Vector Tracker &amp; State Transition Lab</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="icon.svg">
+  <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="state-transition.css">
+  <link rel="stylesheet" href="oscillator.css">
+  <link rel="stylesheet" href="sim-brain.css">
+  <link rel="stylesheet" href="sim-workbench.css">
+  <link rel="stylesheet" href="nova-spire.css">
+  <link rel="stylesheet" href="settings.css">
+  
+<script>
+(function() {
+  'use strict';
+
+  // Prevent double-initialization
+  if (window.__miniappPreviewInstrumented) return;
+  window.__miniappPreviewInstrumented = true;
+
+  var MAX_MESSAGE_LENGTH = 2000;
+  var MAX_MESSAGES_PER_ENTRY = 10;
+  var MAX_BUFFER_ENTRIES = 500;
+
+  function generateSessionId() {
+    try {
+      if (window.crypto && window.crypto.getRandomValues) {
+        var bytes = new Uint8Array(16);
+        window.crypto.getRandomValues(bytes);
+        var hex = '';
+        for (var i = 0; i < bytes.length; i++) {
+          var h = bytes[i].toString(16);
+          if (h.length === 1) h = '0' + h;
+          hex += h;
+        }
+        return hex;
+      }
+    } catch (e) {}
+    return String(Date.now()) + '-' + Math.random().toString(16).slice(2);
+  }
+
+  var sessionId = generateSessionId();
+  var seq = 0;
+  var buffer = [];
+  // Set when signalReady() fires; null until then. Ships in the backlog
+  // snapshot so the builder can tell a booted app from a dead shell.
+  var readyAt = null;
+
+  // Boot snapshot computed at backlog-request time: visible text volume and
+  // interactive element count are the hardened boot criteria (an app with a
+  // silent console but ~0 text and 0 interactive elements is a broken shell).
+  function computeSnapshot() {
+    try {
+      return {
+        bodyTextChars: (document.body ? document.body.innerText.trim().length : 0),
+        interactiveCount: document.querySelectorAll('button, a[href], input, select, textarea, [role="button"]').length,
+        readyAt: readyAt
+      };
+    } catch (e) {
+      return { bodyTextChars: 0, interactiveCount: 0, readyAt: readyAt };
+    }
+  }
+
+  function clampBuffer() {
+    if (buffer.length > MAX_BUFFER_ENTRIES) {
+      buffer.splice(0, buffer.length - MAX_BUFFER_ENTRIES);
+    }
+  }
+
+  // Helper to safely stringify and truncate messages
+  function safeStringify(val) {
+    if (val === null) return 'null';
+    if (val === undefined) return 'undefined';
+    if (typeof val === 'string') {
+      return val.length > MAX_MESSAGE_LENGTH
+        ? val.slice(0, MAX_MESSAGE_LENGTH) + '...'
+        : val;
+    }
+    if (typeof val === 'number' || typeof val === 'boolean') {
+      return String(val);
+    }
+    if (val instanceof Error) {
+      return val.stack || val.message || String(val);
+    }
+    try {
+      var str = JSON.stringify(val, null, 2);
+      return str.length > MAX_MESSAGE_LENGTH
+        ? str.slice(0, MAX_MESSAGE_LENGTH) + '...'
+        : str;
+    } catch (e) {
+      try {
+        return String(val);
+      } catch (e2) {
+        return '[Unserializable]';
+      }
+    }
+  }
+
+  function postToParent(payload, targetOrigin) {
+    if (!window.parent || window.parent === window) return;
+    try {
+      window.parent.postMessage(payload, targetOrigin || '*');
+    } catch (e) {
+      // Silently ignore postMessage errors
+    }
+  }
+
+  function record(level, messages, meta) {
+    seq += 1;
+    var entry = {
+      type: 'miniapp-console',
+      sessionId: sessionId,
+      seq: seq,
+      level: level,
+      messages: messages,
+      ts: Date.now()
+    };
+    if (meta && typeof meta === 'object') {
+      entry.meta = meta;
+    }
+    buffer.push(entry);
+    clampBuffer();
+    postToParent(entry, '*');
+  }
+
+  function recordArgs(level, args, meta) {
+    var messages = [];
+    var len = Math.min(args.length, MAX_MESSAGES_PER_ENTRY);
+    for (var i = 0; i < len; i++) {
+      messages.push(safeStringify(args[i]));
+    }
+    if (args.length > MAX_MESSAGES_PER_ENTRY) {
+      messages.push('... and ' + (args.length - MAX_MESSAGES_PER_ENTRY) + ' more');
+    }
+    record(level, messages, meta);
+  }
+
+  // Save original console methods
+  var origLog = console.log;
+  var origWarn = console.warn;
+  var origError = console.error;
+
+  // Override console methods
+  console.log = function() {
+    recordArgs('log', arguments);
+    return origLog.apply(console, arguments);
+  };
+
+  console.warn = function() {
+    recordArgs('warn', arguments);
+    return origWarn.apply(console, arguments);
+  };
+
+  console.error = function() {
+    recordArgs('error', arguments);
+    return origError.apply(console, arguments);
+  };
+
+  function formatResourceTarget(target) {
+    try {
+      if (!target) return null;
+      var tag = (target.tagName || '').toString().toLowerCase();
+      var url = '';
+      if (tag === 'script') url = target.src || '';
+      else if (tag === 'link') url = target.href || '';
+      else if (tag === 'img') url = target.src || '';
+      else if (tag === 'audio' || tag === 'video') url = target.src || '';
+      else url = target.src || target.href || '';
+      return { tag: tag || 'unknown', url: url || '' };
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function onCaptureError(event) {
+    try {
+      // Resource load errors: event.target is the element that failed to load.
+      if (event && event.target && event.target !== window) {
+        var info = formatResourceTarget(event.target);
+        if (info) {
+          record(
+            'error',
+            ['Resource failed to load: ' + info.tag + ' ' + info.url],
+            { kind: 'resource-error', tag: info.tag, url: info.url }
+          );
+          return;
+        }
+      }
+
+      // Some browsers also deliver ErrorEvent objects here.
+      if (event && typeof event.message === 'string') {
+        var message = event.message || 'Unknown error';
+        var source = event.filename || '';
+        var line = event.lineno || 0;
+        var col = event.colno || 0;
+        var stack = event.error && event.error.stack ? event.error.stack : '';
+
+        var errorMsg = message;
+        if (source) {
+          errorMsg += ' at ' + source;
+          if (line) {
+            errorMsg += ':' + line;
+            if (col) errorMsg += ':' + col;
+          }
+        }
+        if (stack && errorMsg.indexOf(stack) === -1) {
+          errorMsg += '\n' + stack;
+        }
+
+        record('error', [errorMsg], {
+          kind: 'js-error-event',
+          filename: source,
+          lineno: line,
+          colno: col
+        });
+      }
+    } catch (e) {
+      // ignore
+    }
+  }
+
+  // Capture resource load errors (and some JS errors) in capture phase.
+  window.addEventListener('error', onCaptureError, true);
+
+  // Capture unhandled promise rejections
+  window.addEventListener('unhandledrejection', function(event) {
+    var reason = event.reason;
+    var message = 'Unhandled Promise Rejection: ';
+
+    if (reason instanceof Error) {
+      message += reason.stack || reason.message || String(reason);
+    } else {
+      message += safeStringify(reason);
+    }
+
+    record('error', [message], { kind: 'unhandledrejection' });
+  });
+
+  // Capture CSP violations when supported (JS-only)
+  try {
+    document.addEventListener('securitypolicyviolation', function(event) {
+      try {
+        var violated = event.violatedDirective || event.effectiveDirective || '';
+        var blocked = event.blockedURI || '';
+        var srcFile = event.sourceFile || '';
+        var line = event.lineNumber || 0;
+        var col = event.columnNumber || 0;
+        var sample = event.sample || '';
+        var msg = 'CSP Violation: ' + violated;
+        if (blocked) msg += ' blocked=' + blocked;
+        if (srcFile) {
+          msg += ' at ' + srcFile;
+          if (line) {
+            msg += ':' + line;
+            if (col) msg += ':' + col;
+          }
+        }
+        if (sample) msg += ' sample=' + sample;
+
+        record('error', [msg], {
+          kind: 'csp-violation',
+          violatedDirective: violated,
+          blockedURI: blocked,
+          sourceFile: srcFile,
+          lineNumber: line,
+          columnNumber: col,
+          disposition: event.disposition || ''
+        });
+      } catch (e) {}
+    });
+  } catch (e) {}
+
+  // Worker / SharedWorker error capture (best-effort)
+  function attachWorkerListeners(workerLike, scriptUrl, workerKind) {
+    if (!workerLike || !workerLike.addEventListener) return;
+    try {
+      workerLike.addEventListener('error', function(ev) {
+        try {
+          var msg = ev && ev.message ? String(ev.message) : 'Worker error';
+          var file = ev && ev.filename ? String(ev.filename) : '';
+          var line = ev && ev.lineno ? Number(ev.lineno) : 0;
+          var col = ev && ev.colno ? Number(ev.colno) : 0;
+          var stack = ev && ev.error && ev.error.stack ? String(ev.error.stack) : '';
+
+          var combined = msg;
+          if (file) {
+            combined += ' at ' + file;
+            if (line) {
+              combined += ':' + line;
+              if (col) combined += ':' + col;
+            }
+          }
+          if (stack && combined.indexOf(stack) === -1) {
+            combined += '\n' + stack;
+          }
+
+          record('error', [combined], {
+            kind: 'worker-error',
+            workerKind: workerKind,
+            scriptUrl: scriptUrl || ''
+          });
+        } catch (e) {}
+      });
+
+      workerLike.addEventListener('messageerror', function() {
+        record('error', ['Worker messageerror'], {
+          kind: 'worker-messageerror',
+          workerKind: workerKind,
+          scriptUrl: scriptUrl || ''
+        });
+      });
+    } catch (e) {}
+  }
+
+  var patchedWorkers = { worker: false, sharedworker: false };
+
+  function patchWorkerConstructor(name) {
+    try {
+      if (name === 'Worker' && patchedWorkers.worker) return;
+      if (name === 'SharedWorker' && patchedWorkers.sharedworker) return;
+
+      var Original = window[name];
+      if (typeof Original !== 'function') return;
+
+      function Patched(scriptURL, options) {
+        var instance = new Original(scriptURL, options);
+        try {
+          if (name === 'SharedWorker') {
+            attachWorkerListeners(instance, scriptURL, 'sharedworker');
+            if (instance.port) {
+              attachWorkerListeners(instance.port, scriptURL, 'sharedworker-port');
+            }
+          } else {
+            attachWorkerListeners(instance, scriptURL, 'worker');
+          }
+        } catch (e) {}
+        return instance;
+      }
+
+      Patched.prototype = Original.prototype;
+      try {
+        Object.setPrototypeOf(Patched, Original);
+      } catch (e) {}
+
+      window[name] = Patched;
+
+      if (name === 'Worker') patchedWorkers.worker = true;
+      if (name === 'SharedWorker') patchedWorkers.sharedworker = true;
+    } catch (e) {}
+  }
+
+  patchWorkerConstructor('Worker');
+  patchWorkerConstructor('SharedWorker');
+
+  // Handle screenshot requests from parent
+  var html2canvasPromise = null;
+
+  function ensureHtml2Canvas() {
+    if (typeof html2canvas === 'function') {
+      return Promise.resolve(html2canvas);
+    }
+    if (html2canvasPromise) return html2canvasPromise;
+
+    html2canvasPromise = new Promise(function(resolve, reject) {
+      try {
+        var script = document.createElement('script');
+        script.src = 'https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js';
+        script.async = true;
+        script.onload = function() {
+          if (typeof html2canvas === 'function') {
+            resolve(html2canvas);
+          } else {
+            reject(new Error('html2canvas loaded but not available'));
+          }
+        };
+        script.onerror = function() {
+          reject(new Error('Failed to load html2canvas'));
+        };
+        (document.head || document.documentElement || document.body).appendChild(script);
+      } catch (e) {
+        reject(e);
+      }
+    });
+
+    return html2canvasPromise;
+  }
+
+  window.addEventListener('message', function(event) {
+    // Only respond to parent window
+    if (event.source !== window.parent) return;
+
+    if (event.data && event.data.type === 'miniapp-parent-request-backlog') {
+      try {
+        postToParent({
+          type: 'miniapp-console-backlog',
+          sessionId: sessionId,
+          lastSeq: seq,
+          entries: buffer.slice(0),
+          snapshot: computeSnapshot(),
+          ts: Date.now()
+        }, event.origin || '*');
+      } catch (e) {}
+      return;
+    }
+
+    if (!event.data || event.data.type !== 'request-miniapp-screenshot') return;
+
+    // Check if html2canvas is available
+    // Capture screenshot
+    ensureHtml2Canvas()
+      .then(function() {
+        return html2canvas(document.body, {
+          useCORS: true,
+          allowTaint: true,
+          scale: window.devicePixelRatio || 1,
+          logging: false,
+          backgroundColor: null
+        });
+      })
+      .then(function(canvas) {
+        var dataUrl = canvas.toDataURL('image/png');
+        try {
+          event.source.postMessage({
+            type: 'miniapp-screenshot',
+            imageDataUrl: dataUrl,
+            ts: Date.now()
+          }, event.origin || '*');
+        } catch (e) {
+          try {
+            event.source.postMessage({
+              type: 'miniapp-screenshot-error',
+              error: 'Failed to send screenshot: ' + String(e)
+            }, event.origin || '*');
+          } catch (e2) {}
+        }
+      })
+      .catch(function(err) {
+        try {
+          event.source.postMessage({
+            type: 'miniapp-screenshot-error',
+            error: String(err)
+          }, event.origin || '*');
+        } catch (e) {}
+      });
+  });
+
+  // Signal that the preview is ready
+  function signalReady() {
+    try {
+      readyAt = Math.round(performance.now());
+    } catch (e) {}
+    if (!window.parent || window.parent === window) return;
+    try {
+      window.parent.postMessage({
+        type: 'miniapp-preview-ready',
+        sessionId: sessionId,
+        ts: Date.now()
+      }, '*');
+    } catch (e) {}
+  }
+
+  // Signal ready on DOMContentLoaded or immediately if already loaded
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', signalReady);
+  } else {
+    // DOM already loaded, signal ready after a small delay to ensure scripts have run
+    setTimeout(signalReady, 100);
+  }
+})();
+</script><script src="https://miniapps.ai/sdk/miniapps-ai-v1.js"></script><script src="https://miniapps.ai/sdk/miniapp-i18n-v1.js"></script><script defer="" src="main.js"></script>
+  <script defer="" src="state-transition.js"></script>
+  <script defer="" src="oscillator.js"></script>
+  <script defer="" src="sim-brain.js"></script>
+  <script defer="" src="sim-workbench.js"></script>
+  <script defer="" src="settings.js"></script>
+  <script defer="" src="nova-spire.js"></script>
+  <script defer="" src="github-publisher.js"></script>
+</head>
+<body>
+  <main class="app-shell">
+    <header class="topbar">
+      <div class="brand-lockup">
+        <div class="brand-mark" aria-hidden="true"><span></span><span></span><span></span></div>
+        <div>
+          <p class="eyebrow" data-i18n="app.eyebrow">Live telemetry / state transition workspace</p>
+          <h1 data-i18n="app.title">Vector Tracker &amp; State Lab</h1>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <div class="native-tools" data-i18n-aria-label="pwa.features" aria-label="App features">
+          <button class="button button-primary button-small" id="install-app-button" type="button" data-i18n-aria-label="pwa.install" aria-describedby="pwa-feedback" aria-label="Install app"><span data-i18n="pwa.install">Install app</span></button>
+          <button class="button button-quiet button-small" id="share-app-button" type="button" data-i18n-aria-label="pwa.share" aria-label="Share"><span data-i18n="pwa.share">Share</span></button>
+          <button class="button button-quiet button-small" id="fullscreen-app-button" type="button" data-i18n-aria-label="pwa.fullscreen" aria-label="Fullscreen"><span data-i18n="pwa.fullscreen">Fullscreen</span></button>
+          <button class="button button-quiet button-small" id="wake-lock-button" type="button" data-i18n-aria-label="pwa.keepAwake" aria-label="Keep awake"><span data-i18n="pwa.keepAwake">Keep awake</span></button>
+          <span class="pwa-feedback" id="pwa-feedback" role="status" aria-live="polite"></span>
+        </div>
+        <button class="button button-quiet button-small" id="narrate-button" type="button" data-i18n-aria-label="controls.narrate" aria-label="Read status aloud"><span data-i18n="controls.narrate">Read status aloud</span></button>
+        <div class="system-state" id="system-state" data-state="standby">
+          <span class="state-dot" aria-hidden="true"></span>
+          <span id="system-state-label" data-i18n="status.standby">Standby</span>
+        </div>
+      </div>
+    </header>
+
+    <nav class="state-nav" data-i18n-aria-label="navigation.workspace" aria-label="Workspace pages">
+      <button class="button button-quiet" id="show-tracker-page" type="button" data-page="tracker" data-i18n="navigation.tracker">Vector Tracker</button>
+      <button class="button button-quiet" id="show-state-page" type="button" data-page="state" data-i18n="navigation.state">State Transition Lab</button>
+      <button class="button button-quiet" id="show-oscillator-page" type="button" data-page="oscillator" data-i18n="navigation.oscillator">Oscillator Lab</button>
+      <button class="button button-quiet" id="show-brain-page" type="button" data-page="brain" data-i18n="navigation.brain">Sim Brain</button>
+      <button class="button button-quiet" id="show-nova-spire-page" type="button" data-page="nova-spire" data-i18n="navigation.novaSpire">Nova Spire Fluid Core</button>
+      <button class="button button-quiet" id="show-settings-page" type="button" data-page="settings" data-i18n="navigation.settings">Settings</button>
+    </nav>
+
+    <div id="tracker-page" class="workspace-page">
+
+    <section class="hero-panel" aria-labelledby="hero-heading">
+      <div class="hero-copy">
+        <p class="section-kicker" data-i18n="hero.kicker">Flight dynamics / T+120 second profile</p>
+        <h2 id="hero-heading" data-i18n="hero.title">A clearer view of every vector.</h2>
+        <p class="hero-description" data-i18n="hero.description">Monitor a resilient launch profile with mirrored-state verification and live signal confidence.</p>
+      </div>
+      <div class="hero-readout">
+        <span data-i18n="hero.session">Session</span>
+        <strong id="session-time">T+00.0s</strong>
+        <span id="session-note" data-i18n="hero.ready">Ready for initialization</span>
+      </div>
+    </section>
+
+    <section class="constants-panel" aria-labelledby="constants-heading">
+      <div class="section-heading compact-heading">
+        <div><p class="section-kicker" data-i18n="constants.kicker">Reference values</p><h2 id="constants-heading" data-i18n="constants.title">Canonical constants</h2></div>
+        <span class="quiet-label" data-i18n="constants.locked">Locked</span>
+      </div>
+      <div class="constants-grid">
+        <div class="constant-item"><span data-i18n="constants.coupling">Tyrone coupling</span><strong>α = 0.034</strong></div>
+        <div class="constant-item"><span data-i18n="constants.coherence">System coherence</span><strong>0.99997</strong></div>
+        <div class="constant-item"><span data-i18n="constants.carrier">Carrier frequency</span><strong>1.249 kHz</strong></div>
+        <div class="constant-item"><span data-i18n="constants.purr">Purr frequency</span><strong>0.832 kHz</strong></div>
+        <div class="constant-item"><span data-i18n="constants.scm">SCM lock</span><strong>0.8382</strong></div>
+        <div class="constant-item"><span data-i18n="constants.twins">Twin channels</span><strong>42</strong></div>
+      </div>
+    </section>
+
+    <section class="metrics-grid" aria-labelledby="metrics-heading">
+      <div class="section-heading metrics-heading">
+        <div><p class="section-kicker" data-i18n="metrics.kicker">Live signals</p><h2 id="metrics-heading" data-i18n="metrics.title">Flight metrics</h2></div>
+        <span class="update-indicator"><span class="pulse-dot" aria-hidden="true"></span><span data-i18n="metrics.updating">Updates every 100 ms</span></span>
+      </div>
+      <div class="metric-cards">
+        <article class="metric-card metric-card-cyan"><div class="metric-topline"><span class="metric-label" data-i18n="metric.stability">LV-STAB / Load stability</span><span class="metric-tag" data-i18n="status.verified">Verified</span></div><strong class="metric-value" id="lv-stab">0.9897</strong><span class="metric-delta positive" id="lv-stab-delta">+0.0012</span></article>
+        <article class="metric-card metric-card-amber"><div class="metric-topline"><span class="metric-label" data-i18n="metric.velocity">V-VEL / Vector velocity</span><span class="metric-unit">°/s</span></div><strong class="metric-value" id="v-vel">1.48</strong><span class="metric-delta negative" id="v-vel-delta">-0.12</span></article>
+        <article class="metric-card metric-card-violet"><div class="metric-topline"><span class="metric-label" data-i18n="metric.sync">Q-ENT / Quantum sync</span><span class="metric-tag" data-i18n="status.locked">Locked</span></div><strong class="metric-value" id="q-ent">98.2</strong><span class="metric-unit metric-unit-bottom" data-i18n="metric.percent">percent confidence</span></article>
+        <article class="metric-card metric-card-cyan"><div class="metric-topline"><span class="metric-label" data-i18n="metric.altitude">ALTITUDE / Z-vector</span><span class="metric-unit">km</span></div><strong class="metric-value" id="altitude">247.8</strong><span class="metric-delta positive" id="altitude-delta">+5.4</span></article>
+        <article class="metric-card metric-card-violet"><div class="metric-topline"><span class="metric-label" data-i18n="metric.bell">Bell coherence</span><span class="metric-tag" data-i18n="status.mirrored">Mirrored</span></div><strong class="metric-value" id="bell-coherence">0.9942</strong><span class="metric-unit metric-unit-bottom" data-i18n="metric.correlation">correlation</span></article>
+        <article class="metric-card metric-card-amber"><div class="metric-topline"><span class="metric-label" data-i18n="metric.fidelity">Quantum fidelity</span><span class="metric-unit">%</span></div><strong class="metric-value" id="quantum-fidelity">99.7</strong><span class="metric-delta positive" data-i18n="metric.fidelityDelta">+0.3 nominal</span></article>
+      </div>
+    </section>
+
+    <section class="control-panel" aria-labelledby="controls-heading">
+      <div class="section-heading compact-heading">
+        <div><p class="section-kicker" data-i18n="controls.kicker">Mission control</p><h2 id="controls-heading" data-i18n="controls.title">Session controls</h2></div>
+        <span class="control-hint" id="control-hint" data-i18n="controls.hint">Initialize before tracking</span>
+      </div>
+      <div class="controls">
+        <button class="button button-primary" id="initialize-button" type="button"><span aria-hidden="true">◇</span><span data-i18n="controls.initialize">Initialize Bell state</span></button>
+        <button class="button button-secondary" id="start-button" type="button"><span aria-hidden="true">▶</span><span data-i18n="controls.start">Start tracking</span></button>
+        <button class="button button-danger" id="stop-button" type="button"><span aria-hidden="true">■</span><span data-i18n="controls.stop">Emergency stop</span></button>
+        <button class="button button-quiet" id="reset-button" type="button"><span aria-hidden="true">↺</span><span data-i18n="controls.reset">Reset view</span></button>
+        <button class="button button-quiet" id="export-button" type="button"><span aria-hidden="true">↓</span><span data-i18n="controls.export">Export mission report</span></button>
+      </div>
+      <p class="action-feedback" id="action-feedback" role="status" aria-live="polite" data-i18n="feedback.ready">System ready. Initialize the mirrored Bell state to begin.</p>
+    </section>
+
+    <section class="integration-panel" aria-labelledby="integration-heading">
+      <div class="section-heading compact-heading">
+        <div><p class="section-kicker" data-i18n="integration.kicker">Telemetry bridge</p><h2 id="integration-heading" data-i18n="integration.title">Connect a live source</h2></div>
+        <span class="connection-badge" id="connection-badge" data-state="local" data-i18n="integration.local">Local simulator</span>
+      </div>
+      <div class="integration-grid">
+        <label class="field"><span data-i18n="integration.sourceLabel">Data source</span><select id="data-source"><option value="simulation" data-i18n="integration.sourceSimulation">Local simulation</option><option value="api" data-i18n="integration.sourceApi">REST API polling</option><option value="websocket" data-i18n="integration.sourceWebsocket">WebSocket stream</option></select></label>
+        <label class="field field-wide"><span data-i18n="integration.endpointLabel">Endpoint</span><input id="telemetry-endpoint" type="url" inputmode="url" value="/api/telemetry/current" data-i18n-placeholder="integration.endpointPlaceholder" placeholder="https://your-telemetry-host/api/telemetry/current"></label>
+        <div class="integration-actions"><button class="button button-primary" id="connect-button" type="button" data-i18n="integration.connect">Connect source</button><button class="button button-quiet" id="disconnect-button" type="button" data-i18n="integration.disconnect">Use local source</button></div>
+      </div>
+      <div class="upload-row"><label class="file-label" for="telemetry-upload"><span data-i18n="integration.upload">Import CSV or JSON</span><input id="telemetry-upload" type="file" accept=".csv,.json,application/json,text/csv"></label><label class="profile-picker"><span data-i18n="integration.profileLabel">Preloaded source</span><select id="source-profile" data-i18n-aria-label="integration.profileLabel" aria-label="Preloaded source"></select></label><button class="button button-quiet" id="load-profile-button" type="button" data-i18n="integration.loadProfile">Load source</button><button class="button button-quiet" id="health-button" type="button" data-i18n="integration.health">Check endpoint health</button><span class="connection-feedback" id="connection-feedback" role="status" aria-live="polite" data-i18n="integration.localHint">Local simulation is ready.</span></div>
+    </section>
+
+    <section class="quantum-panel" aria-labelledby="quantum-heading">
+      <div class="section-heading compact-heading">
+        <div><p class="section-kicker" data-i18n="quantum.kicker">Quantum operations</p><h2 id="quantum-heading" data-i18n="quantum.title">CNOT mirror control</h2></div>
+        <span class="connection-badge" id="mirror-badge" data-state="ready" data-i18n="quantum.ready">Mirror ready</span>
+      </div>
+      <div class="instance-grid">
+        <article class="instance-card instance-primary"><div class="instance-label" data-i18n="quantum.primaryInstance">Primary instance</div><strong id="primary-instance-state">Q0 · 1 / Q1 · 0</strong><span id="primary-instance-detail" data-i18n="quantum.primaryDetail">Launch control register</span></article>
+        <article class="instance-card instance-mirrored"><div class="instance-label" data-i18n="quantum.mirroredInstance">Mirrored instance</div><strong id="mirrored-instance-state">Q0′ · 1 / Q1′ · 0</strong><span id="mirrored-instance-detail" data-i18n="quantum.mirroredDetail">Coupled verification register</span></article>
+        <article class="coupling-card"><div class="instance-label" data-i18n="quantum.coupling">Tyrone coupling</div><strong id="coupling-value">0.0340</strong><span id="coupling-detail" data-i18n="quantum.couplingDetail">α correction / mirrored link</span></article>
+      </div>
+      <div class="quantum-actions"><button class="button button-primary" id="initialize-circuit-button" type="button" data-i18n="quantum.initialize">Initialize circuit</button><button class="button button-secondary" id="cnot-forward-button" type="button" data-i18n="quantum.cnotForward">Apply CNOT 0 → 1</button><button class="button button-secondary" id="cnot-reverse-button" type="button" data-i18n="quantum.cnotReverse">Apply CNOT 1 → 0</button><button class="button button-quiet" id="run-operations-button" type="button" data-i18n="quantum.runOperations">Run operations</button></div>
+      <div class="gate-board" id="gate-board" aria-live="polite"></div>
+      <p class="action-feedback" id="quantum-feedback" role="status" aria-live="polite" data-i18n="quantum.feedbackReady">Circuit ready. Initialize the register to run a CNOT gate.</p>
+    </section>
+
+    <section class="visual-grid" aria-labelledby="visuals-heading" data-i18n-aria-label="visuals.ariaLabel" aria-label="Telemetry visualizations">
+      <h2 class="sr-only" id="visuals-heading" data-i18n="visuals.heading">Telemetry visualizations</h2>
+      <article class="chart-panel chart-panel-wide"><div class="chart-heading"><div><p class="section-kicker" data-i18n="trajectory.kicker">Position field</p><h2 data-i18n="trajectory.title">Vector trajectory</h2></div><span class="chart-legend"><i class="legend-swatch legend-cyan"></i><span data-i18n="trajectory.primary">Primary vector</span><i class="legend-swatch legend-amber"></i><span data-i18n="trajectory.current">Current point</span></span></div><div class="canvas-wrap canvas-wrap-large"><canvas id="trajectory-canvas" width="900" height="420"></canvas><p class="canvas-fallback" data-i18n="charts.fallback">Live chart appears after initialization.</p></div></article>
+      <article class="chart-panel"><div class="chart-heading"><div><p class="section-kicker" data-i18n="bell.kicker">Correlation field</p><h2 data-i18n="bell.title">Bell distribution</h2></div><span class="chart-legend"><i class="legend-swatch legend-violet"></i><span data-i18n="bell.mirrored">Mirrored state</span></span></div><div class="canvas-wrap"><canvas id="bell-canvas" width="620" height="330"></canvas><p class="canvas-fallback" data-i18n="charts.fallback">Live chart appears after initialization.</p></div></article>
+    </section>
+
+    <section class="diagnostics-panel" aria-labelledby="diagnostics-heading"><div class="section-heading compact-heading"><div><p class="section-kicker" data-i18n="diagnostics.kicker">Operations console</p><h2 id="diagnostics-heading" data-i18n="diagnostics.title">Variables &amp; self-tests</h2></div><button class="button button-quiet button-small" id="run-tests-button" type="button" data-i18n="diagnostics.run">Run all tests</button></div><div class="variable-grid" id="variable-grid"></div><div class="test-list" id="test-list" aria-live="polite"></div><div class="test-summary" id="test-summary" role="status" aria-live="polite" data-i18n="diagnostics.notRun">Tests have not run yet.</div></section>
+
+    <section class="log-panel" aria-labelledby="log-heading"><div class="section-heading compact-heading"><div><p class="section-kicker" data-i18n="logs.kicker">Event stream</p><h2 id="log-heading" data-i18n="logs.title">System log</h2></div><span class="quiet-label" data-i18n="logs.local">Local feed</span></div><div class="log-list" id="system-logs" aria-live="polite"></div><p class="empty-log" id="empty-log" data-i18n="logs.empty">No events yet. Your next system action will appear here.</p></section>
+
+    </div>
+
+    <section id="state-page" class="workspace-page state-page" hidden="" aria-labelledby="state-page-title">
+      <div class="state-hero">
+        <div class="state-hero-copy">
+          <p class="section-kicker" data-i18n="stateTransition.kicker">Formal model / simulation audit</p>
+          <h2 id="state-page-title" data-i18n="stateTransition.title">State Transition Theory Lab</h2>
+          <p data-i18n="stateTransition.description">Explore recursive scaling, active hidden-variable samples, gap-aware computation, mirror-mesh checks, and COPS phase dynamics without confusing model output for physical evidence.</p>
+        </div>
+        <span class="simulation-badge" data-i18n="stateTransition.simulationOnly">Simulation only</span>
+      </div>
+
+      <div class="state-actions">
+        <button class="button button-quiet" id="state-preset-core" type="button" data-i18n="stateTransition.presetCore">Standard core</button>
+        <button class="button button-quiet" id="state-preset-bell" type="button" data-i18n="stateTransition.presetBell">Bell feedback</button>
+        <button class="button button-quiet" id="state-preset-gap" type="button" data-i18n="stateTransition.presetGap">Gap landing</button>
+        <button class="button button-primary" id="state-run-all" type="button" data-i18n="stateTransition.runAll">Run all operations</button>
+      </div>
+
+      <div class="state-metric-grid" aria-label="State transition summary">
+        <div class="state-metric"><span data-i18n="stateTransition.depth">Depth</span><strong id="transition-depth-value">n = 1</strong></div>
+        <div class="state-metric"><span data-i18n="stateTransition.blocks">Grid blocks</span><strong id="transition-blocks">100</strong></div>
+        <div class="state-metric"><span data-i18n="stateTransition.memory">Memory</span><strong id="transition-memory">0.000 GB</strong></div>
+        <div class="state-metric"><span data-i18n="stateTransition.meshIntegrity">Mesh integrity</span><strong id="mesh-integrity">95.0%</strong></div>
+        <div class="state-metric"><span data-i18n="stateTransition.chsh">CHSH |S|</span><strong id="bell-s">0.000</strong></div>
+        <div class="state-metric"><span data-i18n="stateTransition.evidenceLabel">Evidence gate</span><strong id="evidence-summary" data-i18n="stateTransition.evidence.simulated">Simulated output</strong></div>
+      </div>
+
+      <section class="state-card" aria-labelledby="transition-box-title">
+        <div class="state-card-heading"><div><p class="section-kicker" data-i18n="stateTransition.transitionKicker">Recursive scale engine</p><h3 id="transition-box-title" data-i18n="stateTransition.transitionTitle">Transition Box</h3><p data-i18n="stateTransition.transitionDescription">The explicit operator is evaluated as Tⁿ = 100ⁿ; force and memory are displayed as model scaling, not measured quantities.</p></div><span class="quiet-label" data-i18n="stateTransition.audited">Audited formula</span></div>
+        <div class="state-split">
+          <div>
+            <label class="state-field" for="transition-depth"><span data-i18n="stateTransition.depthSlider">Nesting depth n</span><input id="transition-depth" type="range" min="-2" max="7" step="1" value="1"><output id="transition-depth-output" hidden=""></output></label>
+            <div class="state-readouts">
+              <div class="state-readout"><span data-i18n="stateTransition.force">Force magnitude</span><strong id="transition-force">1.000e+20 N</strong></div>
+              <div class="state-readout"><span data-i18n="stateTransition.phase">Polarity phase</span><strong id="transition-phase">Compression</strong></div>
+              <div class="state-readout"><span data-i18n="stateTransition.feasibility">Feasibility zone</span><strong id="transition-zone">Laptop</strong></div>
+              <div class="state-readout"><span data-i18n="stateTransition.correctedMacro">Corrected micro→macro factor</span><strong class="good">10^1.5 ≈ 31.62</strong></div>
+            </div>
+          </div>
+          <canvas class="state-canvas" id="transition-canvas" aria-label="Transition Box scaling chart"></canvas>
+        </div>
+        <p class="state-note" data-i18n="stateTransition.scalingNote">The micro–macro arithmetic is explicit: √(10⁻⁹) × 10⁶ = 10¹·⁵, not 10⁻⁴·⁵. Any amplitude claim still requires a defined physical normalization and spectral factor.</p>
+      </section>
+
+      <section class="state-card" aria-labelledby="bell-lab-title">
+        <div class="state-card-heading"><div><p class="section-kicker" data-i18n="stateTransition.bellKicker">Correlation audit</p><h3 id="bell-lab-title" data-i18n="stateTransition.bellTitle">Bell test &amp; CHSH laboratory</h3><p data-i18n="stateTransition.bellDescription">Every shot samples a shared hidden variable λ. The feedback mode is a separate phenomenological model and is labeled accordingly.</p></div><span class="quiet-label" data-i18n="stateTransition.noClaim">No physical claim</span></div>
+        <div class="state-controls">
+          <label class="state-field"><span data-i18n="stateTransition.mode">Mode</span><select id="bell-mode"><option value="local" data-i18n="stateTransition.localMode">Local hidden-variable</option><option value="feedback" data-i18n="stateTransition.feedbackMode">5D feedback toy model</option></select></label>
+          <label class="state-field"><span data-i18n="stateTransition.shots">Shots</span><input id="bell-shots" type="number" min="1000" max="50000" step="500" value="4000"></label>
+          <label class="state-field"><span data-i18n="stateTransition.noise">Noise σ</span><input id="bell-noise" type="number" min="0" max="0.2" step="0.01" value="0.02"></label>
+          <label class="state-field"><span data-i18n="stateTransition.couplingStrength">Coupling η</span><input id="bell-coupling" type="number" min="0" max="3" step="0.1" value="2.3"></label>
+          <label class="state-field"><span data-i18n="stateTransition.feedbackIterations">Feedback iterations</span><input id="bell-iterations" type="number" min="1" max="20" step="1" value="12"></label>
+          <button class="button button-primary" id="bell-run" type="button" data-i18n="stateTransition.runBell">Run Bell sample</button>
+        </div>
+        <div class="state-split"><div><div class="matrix"><div class="matrix-cell" id="bell-cell-1"><span>E(a₀,b₀)</span><strong id="bell-e1">0.000</strong></div><div class="matrix-cell" id="bell-cell-2"><span>E(a₀,b₁)</span><strong id="bell-e2">0.000</strong></div><div class="matrix-cell" id="bell-cell-3"><span>E(a₁,b₀)</span><strong id="bell-e3">0.000</strong></div><div class="matrix-cell" id="bell-cell-4"><span>E(a₁,b₁)</span><strong id="bell-e4">0.000</strong></div></div><div class="state-readouts"><div class="state-readout"><span data-i18n="stateTransition.verdict">Verdict</span><strong id="bell-verdict">Local bound</strong></div><div class="state-readout"><span data-i18n="stateTransition.shotsUsed">Shots used</span><strong id="bell-shots-used">—</strong></div></div><p class="state-note" id="bell-model-note"></p></div><canvas class="state-canvas" id="bell-lab-canvas" aria-label="CHSH correlation chart"></canvas></div>
+      </section>
+
+      <section class="state-card" aria-labelledby="gap-title">
+        <div class="state-card-heading"><div><p class="section-kicker" data-i18n="stateTransition.gapKicker">Compute allocation</p><h3 id="gap-title" data-i18n="stateTransition.gapTitle">Tendril gap-aware auditor</h3><p data-i18n="stateTransition.gapDescription">Compare honest volumetric cell evaluation with a boundary-contact spread.</p></div><span class="quiet-label">O(R³) / O(R²)</span></div>
+        <div class="state-controls"><label class="state-field"><span data-i18n="stateTransition.radius">Gap radius R</span><input id="gap-radius" type="number" min="0.1" max="20" step="0.1" value="20"></label><label class="state-field"><span data-i18n="stateTransition.spreadWidth">Spread width w</span><input id="gap-width" type="number" min="0.01" max="0.5" step="0.01" value="0.1"></label><label class="state-field"><span data-i18n="stateTransition.cellStep">Cell step δ</span><input id="gap-delta" type="number" min="0.01" max="0.1" step="0.01" value="0.05"></label></div>
+        <div class="state-split"><div class="state-readouts"><div class="state-readout"><span data-i18n="stateTransition.volumeCost">Volume cells</span><strong id="gap-volume">—</strong></div><div class="state-readout"><span data-i18n="stateTransition.landedCost">Landed cells</span><strong id="gap-landed">—</strong></div><div class="state-readout"><span data-i18n="stateTransition.saving">Compute reduction</span><strong class="good" id="gap-saving">—</strong></div><div class="state-readout"><span data-i18n="stateTransition.heuristicBreak">Heuristic R = 1.5w</span><strong id="gap-heuristic">—</strong></div><div class="state-readout"><span data-i18n="stateTransition.equalityBreak">Cell-count equality R*</span><strong id="gap-equality">—</strong></div></div><canvas class="state-canvas" id="gap-canvas" aria-label="Gap-aware compute comparison"></canvas></div>
+        <p class="state-note" data-i18n="stateTransition.gapNote">The displayed equality threshold solves the two cell-count formulas directly: R* = √(1.5wδ). The separate 1.5w threshold is retained as the project’s heuristic and should not be conflated with formula equality.</p>
+      </section>
+
+      <section class="state-card" aria-labelledby="mesh-title">
+        <div class="state-card-heading"><div><p class="section-kicker" data-i18n="stateTransition.meshKicker">Cross-verification</p><h3 id="mesh-title" data-i18n="stateTransition.meshTitle">5D mirror mesh</h3><p data-i18n="stateTransition.meshDescription">A deterministic visualization of sampled node similarity across position, time, and scale axes.</p></div><button class="button button-quiet button-small" id="mesh-refresh" type="button" data-i18n="stateTransition.refreshMesh">Refresh mesh</button></div>
+        <div class="state-split"><canvas class="state-canvas state-canvas-tall" id="mesh-canvas" aria-label="Mirror mesh topology"></canvas><div class="state-table-wrap"><table class="state-table"><thead><tr><th data-i18n="stateTransition.node">Node</th><th data-i18n="stateTransition.expected">Expected</th><th data-i18n="stateTransition.measured">Measured</th><th data-i18n="stateTransition.agreement">Agreement</th></tr></thead><tbody id="mesh-table-body"></tbody></table></div></div>
+      </section>
+
+      <section class="state-card" aria-labelledby="cops-title">
+        <div class="state-card-heading"><div><p class="section-kicker" data-i18n="stateTransition.copsKicker">Oscillator coupling</p><h3 id="cops-title" data-i18n="stateTransition.copsTitle">COPS phase controller</h3><p data-i18n="stateTransition.copsDescription">Uses shortest-angle phase error, bounded integral state, and the supplied velocity/diffusion equations.</p></div><button class="button button-primary button-small" id="cops-run" type="button" data-i18n="stateTransition.runCops">Run COPS</button></div>
+        <div class="state-controls"><label class="state-field"><span data-i18n="stateTransition.frequency">Frequency</span><input id="cops-frequency" type="number" min="0.1" max="4" step="0.1" value="1"></label><label class="state-field"><span data-i18n="stateTransition.baseSpeed">Base speed</span><input id="cops-speed" type="number" min="0.1" max="4" step="0.1" value="1"></label><label class="state-field"><span data-i18n="stateTransition.damping">Damping γ</span><input id="cops-gamma" type="number" min="0" max="1" step="0.01" value="0.1"></label><label class="state-field"><span data-i18n="stateTransition.kp">Kp</span><input id="cops-kp" type="number" min="0" max="3" step="0.05" value="0.8"></label><label class="state-field"><span data-i18n="stateTransition.ki">Ki</span><input id="cops-ki" type="number" min="0" max="1" step="0.01" value="0.1"></label><label class="state-field"><span data-i18n="stateTransition.kd">Kd</span><input id="cops-kd" type="number" min="0" max="1" step="0.01" value="0.05"></label><label class="state-field"><span data-i18n="stateTransition.targetPhase">Target phase</span><input id="cops-target" type="number" min="0" max="6.28" step="0.01" value="1.57"></label></div>
+        <div class="state-split"><div class="state-readouts"><div class="state-readout"><span data-i18n="stateTransition.phase">Polarity phase</span><strong id="cops-phase">—</strong></div><div class="state-readout"><span data-i18n="stateTransition.polarity">Polarity</span><strong id="cops-polarity">—</strong></div><div class="state-readout"><span data-i18n="stateTransition.velocity">Velocity</span><strong id="cops-velocity">—</strong></div><div class="state-readout"><span data-i18n="stateTransition.pid">PID adjustment</span><strong id="cops-pid">—</strong></div><div class="state-readout"><span data-i18n="stateTransition.diffusion">Diffusion rate</span><strong id="cops-diffusion">—</strong></div></div><canvas class="state-canvas" id="cops-canvas" aria-label="COPS phase history"></canvas></div>
+      </section>
+
+      <section class="state-card" aria-labelledby="evidence-title">
+        <div class="state-card-heading"><div><p class="section-kicker" data-i18n="stateTransition.evidenceKicker">Reality boundary</p><h3 id="evidence-title" data-i18n="stateTransition.evidenceTitle">Evidence gate ledger</h3><p data-i18n="stateTransition.evidenceDescription">A software state label is not experimental verification. Keep provenance attached to every output.</p></div><span class="quiet-label" data-i18n="stateTransition.simulatedMetadata">is_simulated: true</span></div>
+        <div class="ledger"><div class="ledger-line"><span data-i18n="stateTransition.gateState">Gate state</span><strong id="evidence-current">Simulated output</strong></div><div class="ledger-line"><span data-i18n="stateTransition.statusKey">Evidence status</span><strong>simulated_model_output</strong></div><div class="ledger-line"><span data-i18n="stateTransition.assumptionKey">Model assumption</span><strong data-i18n="stateTransition.assumptionValue">Toy computation / no instrument data</strong></div></div>
+        <div class="state-actions-row" style="margin-top:14px"><label class="state-field"><span data-i18n="stateTransition.setGate">Set working label</span><select id="evidence-state"><option value="proposed" data-i18n="stateTransition.evidence.proposed">Proposed</option><option value="prototype" data-i18n="stateTransition.evidence.prototype">Prototype</option><option value="simulated" selected="" data-i18n="stateTransition.evidence.simulated">Simulated output</option><option value="reported" data-i18n="stateTransition.evidence.reported">Reported</option><option value="verified" data-i18n="stateTransition.evidence.verified">Verified</option><option value="rejected" data-i18n="stateTransition.evidence.rejected">Rejected</option></select></label><button class="button button-quiet" id="evidence-apply" type="button" data-i18n="stateTransition.applyGate">Apply label</button></div>
+        <p class="state-note" id="evidence-note" data-i18n="stateTransition.evidenceNote">This label describes workflow state only; it does not establish physical evidence.</p>
+      </section>
+
+      <section class="state-card" aria-labelledby="state-tests-title"><div class="state-card-heading"><div><p class="section-kicker" data-i18n="stateTransition.testsKicker">Reproducibility gate</p><h3 id="state-tests-title" data-i18n="stateTransition.testsTitle">Tests &amp; operations</h3></div><button class="button button-quiet button-small" id="state-run-tests" type="button" data-i18n="stateTransition.runTests">Run all tests</button></div><div class="state-tests" id="state-test-list"></div><p class="state-note" id="state-test-summary" data-i18n="stateTransition.notRun">Tests have not run yet.</p></section>
+    </section>
+
+    <section id="oscillator-page" class="workspace-page oscillator-page" hidden="" aria-labelledby="oscillator-page-title">
+      <div class="oscillator-hero">
+        <div>
+          <p class="section-kicker" data-i18n="oscillator.kicker">Acoustics / quantum analogy / browser model</p>
+          <h2 id="oscillator-page-title" data-i18n="oscillator.title">Plate &amp; Oscillator Laboratory</h2>
+          <p data-i18n="oscillator.description">Explore Rayleigh–Ritz free-edge plate modes, square-well probability density, and browser audio. Every result is a model, not a measurement.</p>
+        </div>
+        <span class="simulation-badge" data-i18n="oscillator.simulationOnly">Simulation only</span>
+      </div>
+
+      <div class="oscillator-actions">
+        <button class="button button-primary" id="oscillator-run" type="button" data-i18n="oscillator.pause">Pause animation</button>
+        <button class="button button-secondary" id="osc-autoplay" type="button" aria-pressed="false"><span id="osc-autoplay-start" data-i18n="oscillator.startAutoplay">Start auto-play</span><span id="osc-autoplay-stop" data-i18n="oscillator.stopAutoplay" hidden="">Stop auto-play</span></button>
+        <button class="button button-quiet" id="oscillator-reset" type="button" data-i18n="oscillator.reset">Reset lab</button>
+        <button class="button button-secondary" id="oscillator-defaults" type="button" data-i18n="oscillator.defaults">Restore defaults</button>
+      </div>
+
+      <div class="oscillator-metrics" data-i18n-aria-label="oscillator.summaryLabel" aria-label="Oscillator summary">
+        <div><span data-i18n="oscillator.mode">Selected mode</span><strong id="osc-mode">(1, 1)</strong></div>
+        <div><span data-i18n="oscillator.frequency">Frequency</span><strong id="osc-frequency">— Hz</strong></div>
+        <div><span data-i18n="oscillator.energy">Model energy</span><strong id="osc-energy">— eV</strong></div>
+        <div><span data-i18n="oscillator.status">Engine status</span><strong id="osc-status" data-i18n="oscillator.ready">Ready</strong></div>
+      </div>
+
+      <div class="oscillator-tabs" role="tablist" data-i18n-aria-label="oscillator.tabsLabel" aria-label="Oscillator laboratory views">
+        <button class="button button-quiet is-active" id="osc-tab-plate" type="button" role="tab" aria-selected="true" data-tab="plate" data-i18n="oscillator.plateTab">Plate</button>
+        <button class="button button-quiet" id="osc-tab-quantum" type="button" role="tab" aria-selected="false" data-tab="quantum" data-i18n="oscillator.quantumTab">Quantum</button>
+        <button class="button button-quiet" id="osc-tab-sound" type="button" role="tab" aria-selected="false" data-tab="sound" data-i18n="oscillator.soundTab">Sound</button>
+        <button class="button button-quiet" id="osc-tab-analysis" type="button" role="tab" aria-selected="false" data-tab="analysis" data-i18n="oscillator.analysisTab">Analysis</button>
+      </div>
+
+      <section class="oscillator-panel" id="osc-panel-plate" role="tabpanel" aria-labelledby="osc-tab-plate">
+        <div class="oscillator-panel-heading"><div><p class="section-kicker" data-i18n="oscillator.plateKicker">Chladni-inspired field</p><h3 data-i18n="oscillator.plateTitle">Vibrating plate</h3></div><div class="oscillator-panel-tools"><button class="button button-quiet button-small" id="osc-pattern-cycle" type="button" data-i18n="oscillator.cyclePatterns">Cycle plate patterns</button><span class="quiet-label" id="osc-pattern-status"></span></div></div>
+        <div class="oscillator-split"><div class="oscillator-canvas-frame"><canvas id="osc-plate-canvas" width="640" height="640" data-i18n-aria-label="oscillator.plateCanvasLabel" aria-label="Simulated particles on a vibrating plate"></canvas></div><div class="oscillator-controls">
+          <label class="state-field"><span data-i18n="oscillator.edge">Edge condition</span><select id="osc-edge"><option value="free" data-i18n="oscillator.freeEdge">Free-edge approximation</option><option value="ss" data-i18n="oscillator.supportedEdge">Simply supported exact</option></select></label>
+          <label class="state-field"><span data-i18n="oscillator.material">Material</span><select id="osc-material"><option value="al" data-i18n="oscillator.aluminium">Aluminium</option><option value="st" data-i18n="oscillator.steel">Steel</option><option value="br" data-i18n="oscillator.brass">Brass</option><option value="gl" data-i18n="oscillator.glass">Glass</option></select></label>
+          <label class="state-field"><span data-i18n="oscillator.plateSide">Plate side (cm)</span><input id="osc-side" type="number" min="10" max="40" step="1" value="20"></label>
+          <label class="state-field"><span data-i18n="oscillator.thickness">Thickness (mm)</span><input id="osc-thickness" type="number" min="0.5" max="4" step="0.1" value="1"></label>
+          <label class="state-field"><span data-i18n="oscillator.modeSelect">Mode</span><select id="osc-mode-select"></select></label>
+          <label class="state-field"><span data-i18n="oscillator.particles">Particles</span><input id="osc-particles" type="range" min="200" max="4000" step="100" value="1400"><output id="osc-particles-output">1400</output></label>
+          <label class="state-field"><span data-i18n="oscillator.shake">Shake strength</span><input id="osc-shake" type="range" min="1" max="10" step="1" value="5"><output id="osc-shake-output">5</output></label>
+          <label class="state-field"><span data-i18n="oscillator.jitter">Sand jitter</span><input id="osc-jitter" type="range" min="0" max="10" step="0.5" value="3"><output id="osc-jitter-output">3</output></label>
+        </div></div>
+        <p class="oscillator-note" id="osc-plate-note" data-i18n="oscillator.plateNote">Free-edge modes use a Rayleigh–Ritz thin-plate approximation. They are a model, not a measured Chladni pattern.</p>
+      </section>
+
+      <section class="oscillator-panel" id="osc-panel-quantum" role="tabpanel" aria-labelledby="osc-tab-quantum" hidden="">
+        <div class="oscillator-panel-heading"><div><p class="section-kicker" data-i18n="oscillator.quantumKicker">Same shape / different model</p><h3 data-i18n="oscillator.quantumTitle">Square-well probability density</h3></div><span class="quiet-label" data-i18n="oscillator.analogyBadge">Analogy only</span></div>
+        <div class="oscillator-split"><div class="oscillator-canvas-frame oscillator-quantum-frame"><canvas id="osc-quantum-canvas" width="420" height="420" data-i18n-aria-label="oscillator.quantumCanvasLabel" aria-label="Animated square-well probability density"></canvas></div><div class="oscillator-controls">
+          <label class="state-field"><span data-i18n="oscillator.stateOneN">State 1: n</span><input id="osc-qn" type="number" min="1" max="6" step="1" value="2"></label>
+          <label class="state-field"><span data-i18n="oscillator.stateOneM">State 1: m</span><input id="osc-qm" type="number" min="1" max="6" step="1" value="3"></label>
+          <label class="state-field"><span data-i18n="oscillator.stateTwoN">State 2: n</span><input id="osc-qn2" type="number" min="1" max="6" step="1" value="3"></label>
+          <label class="state-field"><span data-i18n="oscillator.stateTwoM">State 2: m</span><input id="osc-qm2" type="number" min="1" max="6" step="1" value="3"></label>
+          <label class="state-field"><span data-i18n="oscillator.mix">Mix toward state 2 (%)</span><input id="osc-qmix" type="range" min="0" max="100" step="1" value="50"><output id="osc-qmix-output">50%</output></label>
+          <label class="state-field"><span data-i18n="oscillator.boxWidth">Box width (nm)</span><input id="osc-qwidth" type="number" min="0.5" max="5" step="0.1" value="1"></label>
+        </div></div>
+        <p class="oscillator-note" id="osc-quantum-note"></p>
+      </section>
+
+      <section class="oscillator-panel" id="osc-panel-sound" role="tabpanel" aria-labelledby="osc-tab-sound" hidden="">
+        <div class="oscillator-panel-heading"><div><p class="section-kicker" data-i18n="oscillator.soundKicker">Auditory probe</p><h3 data-i18n="oscillator.soundTitle">Oscillator sound</h3></div><span class="quiet-label" data-i18n="oscillator.audioBadge">Local audio</span></div>
+        <div class="oscillator-sound-grid"><div class="oscillator-sound-card"><strong id="osc-sound-readout">— Hz</strong><span id="osc-sound-detail" data-i18n="oscillator.soundReady">Choose a waveform, then play a short tone.</span></div><div class="oscillator-controls">
+          <label class="state-field"><span data-i18n="oscillator.soundSource">Source</span><select id="osc-sound-source"><option value="mode" data-i18n="oscillator.selectedMode">Selected plate mode</option><option value="manual" data-i18n="oscillator.manualFrequency">Manual frequency</option></select></label>
+          <label class="state-field"><span data-i18n="oscillator.manualHz">Manual frequency (Hz)</span><input id="osc-manual-hz" type="number" min="40" max="2000" step="1" value="220"></label>
+          <label class="state-field"><span data-i18n="oscillator.waveform">Waveform</span><select id="osc-wave"><option value="sine" data-i18n="oscillator.sine">Sine</option><option value="triangle" data-i18n="oscillator.triangle">Triangle</option><option value="square" data-i18n="oscillator.square">Square</option><option value="saw" data-i18n="oscillator.saw">Saw</option><option value="strike" data-i18n="oscillator.plateStrike">Plate strike</option></select></label>
+          <label class="state-field"><span data-i18n="oscillator.duration">Duration (s)</span><input id="osc-duration" type="number" min="0.5" max="10" step="0.5" value="3"></label>
+          <label class="state-field"><span data-i18n="oscillator.volume">Volume (%)</span><input id="osc-volume" type="range" min="0" max="100" step="1" value="30"><output id="osc-volume-output">30%</output></label>
+        </div></div>
+        <div class="oscillator-button-row"><button class="button button-primary" id="osc-play" type="button" data-i18n="oscillator.play">Play</button><button class="button button-quiet" id="osc-stop" type="button" data-i18n="oscillator.stop">Stop</button><button class="button button-quiet" id="osc-export-wav" type="button" data-i18n="oscillator.exportWav">Export WAV</button><button class="button button-quiet" id="osc-server-check" type="button" data-i18n="oscillator.checkServer">Check optional server</button></div>
+        <label class="oscillator-server-field state-field"><span data-i18n="oscillator.serverUrl">Optional oscillator server URL</span><input id="osc-server-url" type="url" value="http://127.0.0.1:8765"></label>
+        <p class="oscillator-note" id="osc-sound-note" data-i18n="oscillator.soundNote">Browser audio uses the selected modal frequency. The optional Python server remains a separate toy endpoint and is never treated as physical measurement.</p>
+      </section>
+
+      <section class="oscillator-panel" id="osc-panel-analysis" role="tabpanel" aria-labelledby="osc-tab-analysis" hidden="">
+        <div class="oscillator-panel-heading"><div><p class="section-kicker" data-i18n="oscillator.analysisKicker">Cross-check</p><h3 data-i18n="oscillator.analysisTitle">Mode analysis</h3></div><span class="quiet-label" data-i18n="oscillator.reproducible">Reproducible parameters</span></div>
+        <div class="oscillator-table-wrap"><table class="oscillator-table"><thead><tr><th data-i18n="oscillator.tableMode">Mode</th><th data-i18n="oscillator.tableFree">Free-edge model Hz</th><th data-i18n="oscillator.tableSupported">Supported Hz</th><th data-i18n="oscillator.tableRatio">Ratio</th></tr></thead><tbody id="osc-analysis-body"></tbody></table></div>
+        <div class="oscillator-button-row"><button class="button button-quiet" id="osc-export-csv" type="button" data-i18n="oscillator.exportCsv">Download CSV</button><button class="button button-quiet" id="osc-export-json" type="button" data-i18n="oscillator.exportJson">Download results JSON</button><button class="button button-quiet" id="osc-save-settings" type="button" data-i18n="oscillator.saveSettings">Save settings</button><button class="button button-quiet" id="osc-restore-settings" type="button" data-i18n="oscillator.restoreSettings">Restore settings</button></div>
+        <p class="oscillator-note" id="osc-analysis-note" data-i18n="oscillator.analysisNote">The table compares two mathematical boundary models. Agreement is not validation of a physical instrument or material.</p>
+      </section>
+      <p class="oscillator-feedback" id="oscillator-feedback" role="status" aria-live="polite" data-i18n="oscillator.readyMessage">Oscillator lab ready.</p>
+    </section>
+
+    <section id="brain-page" class="workspace-page brain-page" hidden="" aria-labelledby="brain-page-title">
+      <div class="brain-hero">
+        <div>
+          <p class="section-kicker" data-i18n="simBrain.kicker">Synthetic world / structure discovery</p>
+          <h2 id="brain-page-title" data-i18n="simBrain.title">Sim Brain</h2>
+          <p data-i18n="simBrain.description">A small brain proposes derived variables inside a deterministic predator–resource simulation. It can discover patterns in the model, not in reality.</p>
+        </div>
+        <span class="brain-badge" data-i18n="simBrain.simulationOnly">Synthetic world only</span>
+      </div>
+
+      <section class="brain-card" aria-labelledby="brain-controls-title">
+        <div class="brain-card-heading"><div><p class="section-kicker" data-i18n="simBrain.controlsKicker">Experiment controls</p><h3 id="brain-controls-title" data-i18n="simBrain.controlsTitle">Run the world</h3></div><span class="quiet-label" data-i18n="simBrain.deterministic">Counter-based noise</span></div>
+        <div class="brain-actions"><button class="button button-primary" id="brain-run" type="button" data-i18n="simBrain.pause">Pause</button><button class="button button-secondary" id="brain-step" type="button" data-i18n="simBrain.step">Step</button><button class="button button-quiet" id="brain-force" type="button" data-i18n="simBrain.force">Force brain cycle</button><button class="button button-danger" id="brain-reset" type="button" data-i18n="simBrain.reset">Reset memory</button></div>
+        <div class="brain-controls">
+          <label class="brain-field"><span data-i18n="simBrain.speed">Speed</span><output id="brain-speed-value">3</output><input id="brain-speed" type="range" min="1" max="20" step="1" value="3"></label>
+          <label class="brain-field"><span data-i18n="simBrain.growth">Growth</span><output id="brain-value-growth">1.2</output><input id="brain-growth" type="range" min="0.4" max="2" step="0.05" value="1.2"></label>
+          <label class="brain-field"><span data-i18n="simBrain.noise">Noise</span><output id="brain-value-noise">0.02</output><input id="brain-noise" type="range" min="0" max="0.1" step="0.005" value="0.02"></label>
+          <label class="brain-field"><span data-i18n="simBrain.shock">Shock</span><output id="brain-value-shock">0</output><input id="brain-shock" type="range" min="-0.3" max="0.3" step="0.02" value="0"></label>
+        </div>
+        <p class="brain-note" data-i18n="simBrain.interventionNote">Changing a world slider is an intervention. The speculative shadow no longer matches, so the pair rolls back and recomputes safely.</p>
+      </section>
+
+      <section class="brain-card" aria-labelledby="brain-chart-title">
+        <div class="brain-card-heading"><div><p class="section-kicker" data-i18n="simBrain.chartKicker">Observed state</p><h3 id="brain-chart-title" data-i18n="simBrain.chartTitle">World variables</h3></div><span class="quiet-label" data-i18n="simBrain.chartHint">Solid main / dashed shadow</span></div>
+        <div class="brain-canvas-wrap"><canvas class="brain-canvas" id="brain-canvas" data-i18n-aria-label="simBrain.chartLabel" aria-label="Synthetic world variables over time"></canvas></div>
+        <div class="brain-legend"><span><i class="resource"></i><span data-i18n="simBrain.resource">resource</span></span><span><i class="predator"></i><span data-i18n="simBrain.predator">predator</span></span><span><i class="stress"></i><span data-i18n="simBrain.stress">stress</span></span></div>
+      </section>
+
+      <div class="brain-grid">
+        <section class="brain-card" aria-labelledby="brain-state-title"><div class="brain-card-heading"><div><p class="section-kicker" data-i18n="simBrain.stateKicker">Typed control loop</p><h3 id="brain-state-title" data-i18n="simBrain.stateTitle">Brain state machine</h3></div></div><div id="brain-state-chips" class="brain-state-chips"></div><p id="brain-stat" class="brain-stat"></p><div class="brain-table-wrap"><table class="brain-table"><thead><tr><th data-i18n="simBrain.variable">Variable</th><th data-i18n="simBrain.definition">Definition</th><th data-i18n="simBrain.gain">Gain</th></tr></thead><tbody id="brain-vars"></tbody></table></div></section>
+        <section class="brain-card" aria-labelledby="brain-pair-title"><div class="brain-card-heading"><div><p class="section-kicker" data-i18n="simBrain.pairKicker">Speculative execution</p><h3 id="brain-pair-title" data-i18n="simBrain.pairTitle">Shadow ⇄ main</h3></div></div><div id="brain-pair" class="brain-pair-grid"></div><p class="brain-note" data-i18n="simBrain.pairNote">The shadow prepares future steps from a copy. Exact state and parameter checks guard every fusion.</p></section>
+      </div>
+
+      <section class="brain-card" aria-labelledby="brain-ideas-title"><div class="brain-card-heading"><div><p class="section-kicker" data-i18n="simBrain.ideasKicker">Hypothesis stream</p><h3 id="brain-ideas-title" data-i18n="simBrain.ideasTitle">Ideas and candidates</h3></div><span class="quiet-label" data-i18n="simBrain.noRealityClaim">No reality claim</span></div><ul id="brain-ideas" class="brain-ideas"></ul></section>
+
+      <section class="brain-card" aria-labelledby="brain-discovery-title"><div class="brain-card-heading"><div><p class="section-kicker" data-i18n="simBrain.discoveryKicker">Fresh-data audit</p><h3 id="brain-discovery-title" data-i18n="simBrain.discoveryTitle">Discovery gates</h3></div></div><div class="brain-test-actions"><button class="button button-primary" id="brain-validate" type="button" data-i18n="simBrain.validate">Validate fixed start</button><button class="button button-quiet" id="brain-validate-excited" type="button" data-i18n="simBrain.validateExcited">Validate excited starts</button></div><div class="brain-table-wrap"><table id="brain-discovery" class="brain-table"></table></div><pre id="brain-report" class="brain-report" data-i18n="simBrain.reportPrompt">Run the brain for a few cycles, then validate. All labels describe synthetic model output.</pre></section>
+
+      <section class="brain-card" aria-labelledby="brain-log-title"><div class="brain-card-heading"><div><p class="section-kicker" data-i18n="simBrain.logKicker">Event stream</p><h3 id="brain-log-title" data-i18n="simBrain.logTitle">Transition log</h3></div></div><pre id="brain-log" class="brain-log"></pre></section>
+
+      <section id="workbench-panel" class="workbench-panel" aria-labelledby="workbench-title">
+        <div class="workbench-hero">
+          <div><p class="section-kicker" data-i18n="simWorkbench.kicker">Declared slice / explicit assumptions</p><h3 id="workbench-title" data-i18n="simWorkbench.title">Simulation Workbench</h3><p data-i18n="simWorkbench.description">Interpret a constrained question, approve its assumptions, and explore a seeded model without calling the result a forecast.</p></div>
+          <span class="workbench-badge" data-i18n="simWorkbench.badge">Synthetic model only</span>
+        </div>
+        <nav class="workbench-tabs" data-i18n-aria-label="simWorkbench.sectionsLabel" aria-label="Simulation Workbench sections">
+          <button type="button" data-wb-tab="prompt" aria-selected="true" data-i18n="simWorkbench.promptTab">Prompt</button>
+          <button type="button" data-wb-tab="run" aria-selected="false" data-i18n="simWorkbench.runTab">Run</button>
+          <button type="button" data-wb-tab="narrow" aria-selected="false" data-i18n="simWorkbench.narrowTab">Narrow</button>
+          <button type="button" data-wb-tab="files" aria-selected="false" data-i18n="simWorkbench.filesTab">Files</button>
+          <button type="button" data-wb-tab="gaps" aria-selected="false" data-i18n="simWorkbench.gapsTab">Gaps</button>
+        </nav>
+        <section data-wb-section="prompt" class="workbench-section">
+          <textarea id="wb-prompt" class="workbench-textarea" data-i18n-placeholder="simWorkbench.promptPlaceholder" placeholder="How might delivery delays of 2 days affect inventory with initial stock 1000 and demand 100 per day?">How might delivery delays of 2 days affect inventory with initial stock 1000 and demand 100 per day?</textarea>
+          <p class="workbench-intro" data-i18n="simWorkbench.promptHint">Try an inventory, checkout queue, or toy outbreak question. Anything else returns no validated model.</p>
+          <div class="workbench-row"><button class="button button-primary" id="wb-interpret" type="button" data-i18n="simWorkbench.interpret">Interpret prompt</button><button class="button button-secondary" id="wb-approve" type="button" disabled="" data-i18n="simWorkbench.approve">Approve assumptions and run</button></div>
+          <div id="wb-interpretation"></div>
+          <h4 data-i18n="simWorkbench.contractTitle">Simulation contract</h4><pre id="wb-contract" class="workbench-contract">—</pre>
+          <p class="workbench-muted" data-i18n="simWorkbench.labelLegend">Sourced observation = user-supplied event and source · Estimate = inferred method · Assumption = chosen input · Simulated outcome = model output · Forecast = never issued here.</p>
+        </section>
+        <section data-wb-section="run" class="workbench-section" hidden="">
+          <div id="wb-model-controls" class="workbench-fields"></div>
+          <div class="workbench-card"><div class="workbench-run-settings"><label><span data-i18n="simWorkbench.trialsLabel">Trials</span><output id="wb-trials-value">200</output><input id="wb-trials" type="range" min="50" max="1000" step="50" value="200"></label><label><span data-i18n="simWorkbench.spreadLabel">Parameter uncertainty ±</span><output id="wb-spread-value">15%</output><input id="wb-spread" type="range" min="0" max="40" value="15"></label><label><span data-i18n="simWorkbench.seedLabel">Seed</span><input id="wb-seed" type="number" value="42"></label><label class="workbench-toggle"><input id="wb-live" type="checkbox" checked=""><span data-i18n="simWorkbench.live">live preview</span></label></div><div class="workbench-row"><button class="button button-primary" id="wb-run" type="button" data-i18n="simWorkbench.runSave">Run and save branch</button><button class="button button-quiet" id="wb-stop" type="button" data-i18n="simWorkbench.stop">Stop</button><button class="button button-quiet" id="wb-sensitivity" type="button" data-i18n="simWorkbench.sensitivity">Sensitivity</button><select id="wb-compare" data-i18n-aria-label="simWorkbench.compareLabel" aria-label="Compare run"><option value="" data-i18n="simWorkbench.compareNone">Compare: none</option></select></div></div>
+          <div class="workbench-canvas-wrap"><canvas id="wb-canvas" class="workbench-canvas" data-i18n-aria-label="simWorkbench.chartLabel" aria-label="Simulation outcome band over time"></canvas></div><p class="workbench-chart-note" data-i18n="simWorkbench.chartLegend">Band = P10–P90 of all trials · amber = constraint-consistent trials · dashed = compared run · dots = observations.</p>
+          <h4 data-i18n="simWorkbench.executionTitle">Execution metrics</h4><div id="wb-machine" class="workbench-metric-grid"></div><h4 data-i18n="simWorkbench.quantitiesTitle">Simulated quantities</h4><div id="wb-quantities" class="workbench-metric-grid"></div><p id="wb-sensitivity-output" class="workbench-muted"></p><h4 data-i18n="simWorkbench.gatesTitle">Gates</h4><div id="wb-gates" class="workbench-gates"></div><h4 data-i18n="simWorkbench.timelineTitle">Timeline</h4><div id="wb-timeline" class="workbench-timeline"></div><p id="wb-feedback" class="workbench-feedback" role="status" aria-live="polite"></p>
+        </section>
+        <section data-wb-section="narrow" class="workbench-section" hidden="">
+          <h4 data-i18n="simWorkbench.constraintsTitle">Constraints narrow what could be true</h4><div class="workbench-card"><div class="workbench-row"><label><span data-i18n="simWorkbench.finalMin">Final value ≥</span><input id="wb-min" type="number"></label><label><span data-i18n="simWorkbench.finalMax">≤</span><input id="wb-max" type="number"></label><label><span data-i18n="simWorkbench.peakMax">Peak never above</span><input id="wb-peak" type="number"></label></div><label class="workbench-toggle"><input id="wb-use-observations" type="checkbox"><span data-i18n="simWorkbench.matchObservations">must match observations within</span><input id="wb-tolerance" type="number" value="20" min="0" max="100"> <span>% RMSE</span></label><p class="workbench-muted" data-i18n="simWorkbench.observationHint">Paste one time,value pair per line. No live feed exists here.</p><textarea id="wb-observations" class="workbench-textarea" data-i18n-placeholder="simWorkbench.observationPlaceholder" placeholder="5,820
+10,640
+20,310"></textarea><button class="button button-quiet" id="wb-save-observations" type="button" data-i18n="simWorkbench.saveObservations">Save observations</button></div><div id="wb-narrow" class="workbench-card"></div><div class="workbench-card"><p data-i18n="simWorkbench.notReality">Not a forecast, calibration, or verified history. Imported data is sourced only when you provide its source.</p><p data-i18n="simWorkbench.whyNotEverything">Finite state is not unbounded detail; chaos amplifies input errors; many variables are unmeasured. The remaining output is a feasible set, not the truth.</p></div>
+        </section>
+        <section data-wb-section="files" class="workbench-section" hidden=""><div class="workbench-card"><div id="wb-files" class="workbench-file-list"></div><pre id="wb-file-view" class="workbench-file-view" data-i18n="simWorkbench.selectFile">Select a file.</pre></div></section>
+        <section data-wb-section="gaps" class="workbench-section" hidden=""><h4 data-i18n="simWorkbench.gapsTitle">Things not built</h4><div id="wb-gaps" class="workbench-gaps"></div><p class="workbench-muted" data-i18n="simWorkbench.unknowns">Unknown unknowns cannot be listed by definition. This checklist is not complete.</p></section>
+      </section>
+    </section>
+
+    <section id="settings-page" class="workspace-page" hidden="" aria-labelledby="settings-title">
+      <div id="settings-root"></div>
+    </section>
+
+    <section id="nova-spire-page" class="workspace-page nova-page" hidden="" aria-labelledby="nova-spire-title">
+      <header class="nova-header">
+        <div>
+          <p class="section-kicker" data-i18n="novaSpire.kicker">Simulation / telemetry / browser model</p>
+          <h2 class="nova-title" id="nova-spire-title" data-i18n="novaSpire.title">Nova Spire × Pixel Fluid Core</h2>
+          <p class="nova-subtitle" data-i18n="novaSpire.description">Interactive simulation and telemetry console for the bidirectional Rust wgpu engine and a 5D Navier–Stokes Pixel Fluid Core.</p>
+        </div>
+        <div class="nova-header-actions">
+          <button class="nova-button primary" id="nova-toggle" type="button"><span id="nova-toggle-label" data-i18n="novaSpire.pause">Pause simulation</span></button>
+          <button class="nova-button" id="nova-wave" type="button" data-i18n="novaSpire.wavePulse">Wave pulse</button>
+          <button class="nova-button" id="nova-export" type="button" data-i18n="novaSpire.export">Export JSON</button>
+          <button class="nova-button" id="nova-reset" type="button"><span id="nova-reset-label" data-i18n="novaSpire.reset">Reset</span></button>
+        </div>
+      </header>
+
+      <section class="nova-kpi-grid" aria-label="Simulation key performance indicators">
+        <article class="nova-kpi"><span class="nova-label" data-i18n="novaSpire.frameRate">Frame rate and budget</span><strong><span class="value" id="nova-kpi-fps">60.0</span> <small>FPS</small></strong><small id="nova-frame-budget">16.6 ms frame · Vulkan / WebGPU</small></article>
+        <article class="nova-kpi"><span class="nova-label" data-i18n="novaSpire.activeField">Active fluid field</span><strong class="accent" id="nova-kpi-cells">2,097,152</strong><small id="nova-grid-label">128³ · 5D</small><small id="nova-dispatch">Workgroup (8, 8, 8) · 2.40 ms compute</small></article>
+        <article class="nova-kpi"><span class="nova-label" data-i18n="novaSpire.coupling">Bidirectional coupling</span><strong><span id="nova-kpi-coupling">5.0</span> <small>ms sync</small></strong><small id="nova-cops">COPS n = 3.80 · Stabilized</small></article>
+        <article class="nova-kpi"><span class="nova-label" data-i18n="novaSpire.verifiedSuite">Verified build suite</span><strong>563 / 563</strong><small data-i18n="novaSpire.suiteDetail">485 Rust (12 crates) · 78 TS (5 modules)</small></article>
+      </section>
+
+      <div class="nova-workspace">
+        <section class="nova-panel" aria-labelledby="nova-fluid-heading">
+          <div class="nova-panel-heading"><div><h3 class="nova-heading" id="nova-fluid-heading" data-i18n="novaSpire.fluidTitle">Navier–Stokes and Nova coupling canvas</h3><span class="nova-label" data-i18n="novaSpire.fluidSubtitle">Semi-Lagrangian advection · pressure projection</span></div><div class="nova-tabs" role="tablist" aria-label="Visualization mode"><button class="nova-tab active" data-nova-mode="velocity" type="button" data-i18n="novaSpire.velocity">Velocity</button><button class="nova-tab" data-nova-mode="pressure" type="button" data-i18n="novaSpire.pressure">Pressure</button><button class="nova-tab" data-nova-mode="tetrahedral" type="button" data-i18n="novaSpire.wave5d">5D wave</button><button class="nova-tab" data-nova-mode="cube" type="button" data-i18n="novaSpire.cube">Coupled cube</button></div></div>
+          <div class="nova-canvas-frame"><canvas id="nova-fluid-canvas" aria-label="Fluid field visualization"></canvas><div class="nova-hud"><span class="nova-readout" id="nova-hud-left">GRID 128³ · WEBGPU · 60.0 FPS</span><span class="nova-readout" id="nova-hud-right">PEAK |v| 0.00 · P_MAX 0.00</span></div><span class="nova-hint" data-i18n="novaSpire.canvasHint">Drag across the field to inject velocity and density impulses.</span></div>
+          <div class="nova-pipeline"><div class="nova-stage active"><strong data-i18n="novaSpire.gravity">1. Gravity</strong><span id="nova-stage-gravity">g = [0.0, -9.80, 0.0]</span></div><div class="nova-stage"><strong data-i18n="novaSpire.advection">2. Advection</strong><span data-i18n="novaSpire.advectionDetail">Semi-Lagrangian backtrace</span></div><div class="nova-stage"><strong data-i18n="novaSpire.diffusion">3. Diffusion</strong><span id="nova-stage-viscosity">ν = 0.10 · Implicit</span></div><div class="nova-stage"><strong data-i18n="novaSpire.projection">4. Projection</strong><span data-i18n="novaSpire.projectionDetail">∇·v = 0 · Pressure solve</span></div></div>
+          <div class="nova-control-well"><div class="nova-controls"><label class="nova-field"><span data-i18n="novaSpire.resolution">Grid resolution preset</span><select class="nova-select" id="nova-resolution"><option value="low">Low · 32³</option><option value="medium">Medium · 64³</option><option value="high" selected="">High · 128³</option><option value="ultra">Ultra · 256³</option></select></label><label class="nova-field"><span data-i18n="novaSpire.backend">Compute backend</span><select class="nova-select" id="nova-backend"><option value="webgpu">WebGPU compute</option><option value="canvas2d">Canvas2D CPU fallback</option></select></label><label class="nova-field"><span data-i18n="novaSpire.viscosity">Viscosity (ν)</span><div class="nova-slider-pair"><input class="nova-slider" id="nova-slider-viscosity" type="range" min=".01" max=".5" step=".01" value=".1"><input class="nova-input" id="nova-input-viscosity" type="number" min=".01" max=".5" step=".01" value=".10"></div></label><label class="nova-field"><span data-i18n="novaSpire.gravityY">Gravity Y (m/s²)</span><div class="nova-slider-pair"><input class="nova-slider" id="nova-slider-gravity" type="range" min="-20" max="5" step=".1" value="-9.8"><input class="nova-input" id="nova-input-gravity" type="number" min="-20" max="5" step=".1" value="-9.8"></div></label><label class="nova-field"><span data-i18n="novaSpire.tension">Surface tension (σ)</span><div class="nova-slider-pair"><input class="nova-slider" id="nova-slider-tension" type="range" min="0" max=".25" step=".01" value=".07"><input class="nova-input" id="nova-input-tension" type="number" min="0" max=".25" step=".01" value=".07"></div></label><label class="nova-field"><span data-i18n="novaSpire.copsSetpoint">COPS stabilization setpoint (n)</span><div class="nova-slider-pair"><input class="nova-slider" id="nova-slider-cops" type="range" min="3.4" max="4.2" step=".02" value="3.8"><input class="nova-input" id="nova-input-cops" type="number" min="3.4" max="4.2" step=".02" value="3.80"></div></label></div><div class="nova-action-bar"><span class="nova-feedback" id="nova-feedback" role="status" aria-live="polite" data-i18n="novaSpire.feedbackReady">Simulation calibrated to the v1.0.0 baseline.</span><div class="nova-button-row"><button class="nova-button" id="nova-vortex" type="button" data-i18n="novaSpire.injectVortex">Inject vortex</button><button class="nova-button" id="nova-clear" type="button" data-i18n="novaSpire.clearField">Clear field</button></div></div></div>
+        </section>
+        <div class="nova-stack"><section class="nova-panel" aria-labelledby="nova-mandala-heading"><div class="nova-panel-heading"><div><h3 class="nova-heading" id="nova-mandala-heading" data-i18n="novaSpire.mandalaTitle">Mandala telemetry rings</h3><span class="nova-label" data-i18n="novaSpire.mandalaSubtitle">3 rings · 13 live engine nodes · Ω core</span></div><span class="nova-status" id="nova-mandala-status" data-i18n="novaSpire.stream">60 Hz stream</span></div><div class="nova-mandala"><canvas id="nova-mandala" aria-label="Interactive telemetry rings"></canvas></div><div class="nova-meta-grid"><div class="nova-meta"><span class="nova-label" data-i18n="novaSpire.selectedNode">Selected node</span><strong id="nova-node-name">Render</strong></div><div class="nova-meta"><span class="nova-label" data-i18n="novaSpire.currentValue">Current value</span><strong id="nova-node-val">1.20 ms</strong></div><div class="nova-meta"><span class="nova-label" data-i18n="novaSpire.ringLayer">Ring layer</span><strong id="nova-node-ring">Ring 1 · Subsystems</strong></div></div></section><section class="nova-panel" aria-labelledby="nova-chart-heading"><div class="nova-panel-heading"><div><h3 class="nova-heading" id="nova-chart-heading" data-i18n="novaSpire.chartTitle">Frame budget and coupling trace</h3><span class="nova-label" data-i18n="novaSpire.chartSubtitle">Rolling 40 frames · 16.6 ms threshold</span></div><span class="nova-status" id="nova-chart-badge">60 Hz</span></div><div class="nova-chart"><canvas id="nova-chart" aria-label="Frame and coupling telemetry chart"></canvas></div></section></div>
+      </div>
+
+      <section class="nova-explorer"><section class="nova-panel" aria-labelledby="nova-modules-heading"><div class="nova-panel-heading"><div><h3 class="nova-heading" id="nova-modules-heading" data-i18n="novaSpire.modulesTitle">Monorepo crates and test suite</h3><span class="nova-label" data-i18n="novaSpire.modulesSubtitle">nova-sovereign workspace · click a row to inspect</span></div><span class="nova-status">563 / 563 PASS</span></div><div class="nova-filter"><label class="nova-field nova-search"><span data-i18n="novaSpire.filterModules">Filter modules</span><input class="nova-input" id="nova-search" type="search" data-i18n-placeholder="novaSpire.searchPlaceholder" placeholder="Search crate, module, or status…"></label><div class="nova-filter-pills"><button class="nova-pill active" data-nova-cat="all" type="button">All (20)</button><button class="nova-pill" data-nova-cat="rust" type="button">Rust (12)</button><button class="nova-pill" data-nova-cat="ts" type="button">Pixel TS (5)</button><button class="nova-pill" data-nova-cat="integration" type="button">Integration (3)</button></div></div><div class="nova-table-wrap"><table class="nova-table"><thead><tr><th><button class="nova-pill" data-nova-sort="id" type="button" data-i18n="novaSpire.moduleColumn">Module</button></th><th><button class="nova-pill" data-nova-sort="layer" type="button" data-i18n="novaSpire.layerColumn">Layer</button></th><th class="num"><button class="nova-pill" data-nova-sort="tests" type="button" data-i18n="novaSpire.testsColumn">Tests</button></th><th data-i18n="novaSpire.statusColumn">Status</th></tr></thead><tbody id="nova-modules"></tbody></table></div></section><section class="nova-panel" aria-labelledby="nova-evidence-heading"><div class="nova-panel-heading"><div><h3 class="nova-heading" id="nova-evidence-heading" data-i18n="novaSpire.evidenceTitle">Hardware evidence and inspector</h3><span class="nova-label" id="nova-evidence-subtitle" data-i18n="novaSpire.inspectorSubtitle">Verified artifact reports and live snapshot</span></div><div class="nova-tabs nova-evidence-tabs"><button class="nova-tab active" data-nova-evidence="fluid" type="button" data-i18n="novaSpire.fluidCore">Fluid core</button><button class="nova-tab" data-nova-evidence="triangle" type="button" data-i18n="novaSpire.triangle">Triangle</button><button class="nova-tab" data-nova-evidence="live" type="button" data-i18n="novaSpire.liveFrame">Live frame</button><button class="nova-tab" data-nova-evidence="module" type="button" data-i18n="novaSpire.module">Module</button></div></div><div class="nova-meta-grid" id="nova-meta-grid"></div><div><span class="nova-label" id="nova-evidence-label">evidence/fluid_core.report.json</span><pre class="nova-code" id="nova-evidence-code"></pre></div></section></section>
+      <footer class="nova-footer"><span data-i18n="novaSpire.sources">Sources: Nova Spire × Pixel Fluid Core simulation report and browser-generated telemetry.</span><span data-i18n="novaSpire.host">Local browser model · no network source required.</span></footer>
+    </section>
+
+    <footer class="footer"><span data-i18n="footer.message">For Trae &amp; Kaden — you are powerful, loved, and forever.</span><span class="footer-mark" aria-hidden="true">∞</span></footer>
+  </main>
+
+</body></html>

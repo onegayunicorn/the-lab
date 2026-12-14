@@ -1,0 +1,204 @@
+(() => {
+  const t = (key, values) => window.miniappI18n?.t(key, values) ?? key;
+  const API = 'https://api.github.com';
+  const DEFAULT_OWNER = 'onegayunicorn';
+  const DEFAULT_REPO = 'the-lab';
+  const DEFAULT_BRANCH = 'main';
+  const APP_FILES = [
+    'icon.svg', 'index.html', 'locales/en.json', 'manifest.webmanifest', 'miniapp.i18n.json',
+    'main.js', 'styles.css', 'state-transition.css', 'state-transition.js', 'oscillator.css', 'oscillator.js',
+    'sim-brain.css', 'sim-brain.js', 'sim-workbench.css', 'sim-workbench.js', 'nova-spire.css', 'nova-spire.js',
+    'settings.css', 'settings.js', 'sw.js', 'vector_tracker_server.js', 'vector_tracker_server.py', 'github-publisher.css', 'github-publisher.js'
+  ];
+  const publisher = { token: '', user: null, busy: false, dialog: null, output: null, progress: null, status: null };
+  const $ = (id) => document.getElementById(id);
+  const safeText = (value) => String(value ?? '').replace(/\s+/g, ' ').trim();
+
+  function loadStyles() {
+    if (document.querySelector('link[data-github-publisher-style]')) return;
+    const link = document.createElement('link');
+    link.rel = 'stylesheet'; link.href = './github-publisher.css'; link.dataset.githubPublisherStyle = 'true';
+    document.head.append(link);
+  }
+
+  function makeButton(labelKey, id, extra = '') {
+    const button = document.createElement('button');
+    button.type = 'button'; button.id = id; button.className = `github-publisher-button${extra ? ` ${extra}` : ''}`;
+    button.textContent = t(labelKey); return button;
+  }
+
+  function setOutput(message, tone = '') {
+    if (!publisher.output) return;
+    publisher.output.textContent = message;
+    publisher.output.className = `github-publisher-output${tone ? ` ${tone}` : ''}`;
+  }
+
+  function setStatus(message, tone = '') {
+    if (!publisher.status) return;
+    publisher.status.textContent = message;
+    publisher.status.className = `github-publisher-status${tone ? ` ${tone}` : ''}`;
+  }
+
+  function setBusy(busy) {
+    publisher.busy = busy;
+    document.querySelectorAll('[data-github-action]').forEach((button) => { button.disabled = busy; });
+    if (publisher.progress) publisher.progress.hidden = !busy;
+  }
+
+  function apiHeaders() {
+    return { Accept: 'application/vnd.github+json', Authorization: `Bearer ${publisher.token}`, 'X-GitHub-Api-Version': '2022-11-28' };
+  }
+
+  async function githubRequest(path, options = {}) {
+    if (!publisher.token) throw new Error(t('githubPublisher.loginRequired'));
+    const response = await fetch(`${API}${path}`, { ...options, headers: { ...apiHeaders(), ...(options.headers || {}) } });
+    let data = null;
+    try { data = await response.json(); } catch (error) { data = null; }
+    if (!response.ok) {
+      const detail = safeText(data?.message);
+      const error = new Error(detail || t('githubPublisher.requestFailed', { status: response.status }));
+      error.status = response.status; throw error;
+    }
+    return data;
+  }
+
+  function repoParts() {
+    const owner = $('github-owner')?.value.trim() || DEFAULT_OWNER;
+    const repo = $('github-repo')?.value.trim() || DEFAULT_REPO;
+    const branch = $('github-branch')?.value.trim() || DEFAULT_BRANCH;
+    if (!/^[A-Za-z0-9_.-]+$/.test(owner) || !/^[A-Za-z0-9_.-]+$/.test(repo) || !/^[A-Za-z0-9_.-]+$/.test(branch)) throw new Error(t('githubPublisher.invalidRepo'));
+    return { owner, repo, branch, base: `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}` };
+  }
+
+  async function login() {
+    const token = $('github-token')?.value.trim();
+    if (!token) { setOutput(t('githubPublisher.enterToken'), 'error'); return; }
+    publisher.token = token;
+    setBusy(true); setOutput(t('githubPublisher.checkingToken'));
+    try {
+      const repo = repoParts();
+      const user = await githubRequest('/user');
+      await githubRequest(`${repo.base}`);
+      publisher.user = user;
+      setStatus(t('githubPublisher.signedInAs', { user: user.login || 'GitHub user' }), 'success');
+      setOutput(t('githubPublisher.loginSuccess', { repo: `${repo.owner}/${repo.repo}` }), 'success');
+      $('github-token').value = '';
+      $('github-token').setAttribute('placeholder', t('githubPublisher.tokenActive'));
+      $('github-login').textContent = t('githubPublisher.recheck');
+      $('github-publish').disabled = false; $('github-pages').disabled = false;
+    } catch (error) {
+      publisher.token = ''; publisher.user = null;
+      setStatus(t('githubPublisher.notConnected'), 'error'); setOutput(error.message || t('githubPublisher.loginFailed'), 'error');
+    } finally { setBusy(false); }
+  }
+
+  function encodeBase64(buffer) {
+    const bytes = new Uint8Array(buffer); let binary = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    return btoa(binary);
+  }
+
+  async function readAppFiles() {
+    const files = [];
+    for (let index = 0; index < APP_FILES.length; index += 1) {
+      const path = APP_FILES[index];
+      const response = await fetch(`./${path}`, { cache: 'no-store' });
+      if (!response.ok) throw new Error(t('githubPublisher.fileUnavailable', { path }));
+      files.push({ path, content: encodeBase64(await response.arrayBuffer()) });
+      if (publisher.progress) publisher.progress.querySelector('span').style.width = `${Math.round(((index + 1) / APP_FILES.length) * 45)}%`;
+    }
+    return files;
+  }
+
+  async function publishCommit() {
+    if (!publisher.token) { setOutput(t('githubPublisher.loginRequired'), 'error'); return; }
+    setBusy(true); setOutput(t('githubPublisher.collectingFiles'));
+    try {
+      const repo = repoParts();
+      const files = await readAppFiles();
+      const ref = await githubRequest(`${repo.base}/git/ref/heads/${encodeURIComponent(repo.branch)}`);
+      const parentSha = ref.object?.sha;
+      if (!parentSha) throw new Error(t('githubPublisher.branchUnavailable'));
+      const parentCommit = await githubRequest(`${repo.base}/git/commits/${parentSha}`);
+      const entries = [];
+      for (let index = 0; index < files.length; index += 1) {
+        const blob = await githubRequest(`${repo.base}/git/blobs`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ content: files[index].content, encoding: 'base64' }) });
+        entries.push({ path: files[index].path, mode: '100644', type: 'blob', sha: blob.sha });
+        if (publisher.progress) publisher.progress.querySelector('span').style.width = `${45 + Math.round(((index + 1) / files.length) * 40)}%`;
+      }
+      const tree = await githubRequest(`${repo.base}/git/trees`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ base_tree: parentCommit.tree.sha, tree: entries }) });
+      const commit = await githubRequest(`${repo.base}/git/commits`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ message: t('githubPublisher.commitMessage'), tree: tree.sha, parents: [parentSha] }) });
+      await githubRequest(`${repo.base}/git/refs/heads/${encodeURIComponent(repo.branch)}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sha: commit.sha, force: false }) });
+      if (publisher.progress) publisher.progress.querySelector('span').style.width = '100%';
+      setOutput(t('githubPublisher.commitSuccess', { repo: `${repo.owner}/${repo.repo}`, branch: repo.branch }), 'success');
+      setStatus(t('githubPublisher.published'), 'success');
+    } catch (error) { setOutput(error.message || t('githubPublisher.publishFailed'), 'error'); setStatus(t('githubPublisher.publishFailed'), 'error'); }
+    finally { setBusy(false); }
+  }
+
+  async function deployPages() {
+    if (!publisher.token) { setOutput(t('githubPublisher.loginRequired'), 'error'); return; }
+    setBusy(true); setOutput(t('githubPublisher.pagesChecking'));
+    try {
+      const repo = repoParts();
+      let pages;
+      try { pages = await githubRequest(`${repo.base}/pages`); } catch (error) {
+        if (error.status !== 404) throw error;
+        pages = await githubRequest(`${repo.base}/pages`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ source: { branch: repo.branch, path: '/' } }) });
+      }
+      await githubRequest(`${repo.base}/pages/builds`, { method: 'POST', headers: { 'Content-Type': 'application/json' } });
+      const url = pages?.html_url || `https://${repo.owner}.github.io/${repo.repo}/`;
+      setOutput(t('githubPublisher.pagesSuccess', { url }), 'success'); setStatus(t('githubPublisher.pagesReady'), 'success');
+    } catch (error) { setOutput(error.message || t('githubPublisher.pagesFailed'), 'error'); setStatus(t('githubPublisher.pagesFailed'), 'error'); }
+    finally { setBusy(false); }
+  }
+
+  function buildDialog() {
+    if ($('github-publisher-dialog')) return $('github-publisher-dialog');
+    const dialog = document.createElement('dialog'); dialog.id = 'github-publisher-dialog'; dialog.className = 'github-publisher-dialog';
+    dialog.innerHTML = `<form method="dialog" aria-labelledby="github-publisher-title"><header><div><h3 id="github-publisher-title">${t('githubPublisher.title')}</h3><p>${t('githubPublisher.description')}</p></div><button class="github-publisher-close" id="github-publisher-close" type="button" aria-label="${t('githubPublisher.close')}">×</button></header><div class="github-publisher-grid"><label class="github-publisher-field"><span>${t('githubPublisher.owner')}</span><input id="github-owner" value="${DEFAULT_OWNER}" autocomplete="off"></label><label class="github-publisher-field"><span>${t('githubPublisher.repository')}</span><input id="github-repo" value="${DEFAULT_REPO}" autocomplete="off"></label><label class="github-publisher-field"><span>${t('githubPublisher.branch')}</span><input id="github-branch" value="${DEFAULT_BRANCH}" autocomplete="off"></label><label class="github-publisher-field full"><span>${t('githubPublisher.token')}</span><input id="github-token" type="password" autocomplete="off" spellcheck="false" placeholder="${t('githubPublisher.tokenPlaceholder')}"></label></div><div class="github-publisher-note"><strong>${t('githubPublisher.securityLabel')}</strong> ${t('githubPublisher.securityNote')}</div><div class="github-publisher-progress" id="github-publisher-progress" hidden><span></span></div><p class="github-publisher-output" id="github-publisher-output" role="status" aria-live="polite"></p><div class="github-publisher-toolbar"><button class="github-publisher-button" id="github-login" data-github-action type="button">${t('githubPublisher.login')}</button><button class="github-publisher-button primary" id="github-publish" data-github-action type="button" disabled>${t('githubPublisher.push')}</button><button class="github-publisher-button pages" id="github-pages" data-github-action type="button" disabled>${t('githubPublisher.deployPages')}</button></div></form>`;
+    document.body.append(dialog); publisher.dialog = dialog; publisher.output = $('github-publisher-output'); publisher.progress = $('github-publisher-progress');
+    $('github-login').addEventListener('click', () => { void login(); }); $('github-publish').addEventListener('click', () => { void publishCommit(); }); $('github-pages').addEventListener('click', () => { void deployPages(); }); $('github-publisher-close').addEventListener('click', () => dialog.close());
+    dialog.addEventListener('click', (event) => { if (event.target === dialog) dialog.close(); });
+    return dialog;
+  }
+
+  function openPublisher(showPages = false) {
+    const dialog = buildDialog();
+    if (typeof dialog.showModal === 'function') dialog.showModal(); else dialog.setAttribute('open', '');
+    if (showPages) setOutput(t('githubPublisher.loginBeforePages'));
+  }
+
+  function mountSettings() {
+    const openButton = $('settings-github-open');
+    const pagesButton = $('settings-github-pages');
+    if (openButton && openButton.dataset.githubPublisherMounted !== 'true') {
+      openButton.dataset.githubPublisherMounted = 'true';
+      openButton.addEventListener('click', () => openPublisher(false));
+    }
+    if (pagesButton && pagesButton.dataset.githubPublisherMounted !== 'true') {
+      pagesButton.dataset.githubPublisherMounted = 'true';
+      pagesButton.addEventListener('click', () => openPublisher(true));
+    }
+  }
+
+  function mount() {
+    loadStyles();
+    const header = document.querySelector('.nova-header');
+    if (header && !header.querySelector('[data-github-publisher-mounted]')) {
+      const actions = header.querySelector('.nova-header-actions');
+      if (actions) {
+        const wrap = document.createElement('div'); wrap.className = 'github-publisher-actions'; wrap.dataset.githubPublisherMounted = 'true';
+        const loginButton = makeButton('githubPublisher.open', 'github-publisher-open', 'primary'); const pagesButton = makeButton('githubPublisher.deployShort', 'github-publisher-pages-short', 'pages');
+        const status = document.createElement('span'); status.className = 'github-publisher-status'; status.id = 'github-publisher-status'; status.textContent = t('githubPublisher.notConnected'); publisher.status = status;
+        wrap.append(loginButton, pagesButton, status); actions.prepend(wrap);
+        loginButton.addEventListener('click', () => openPublisher(false));
+        pagesButton.addEventListener('click', () => openPublisher(true));
+      }
+    }
+    mountSettings();
+  }
+
+  document.addEventListener('DOMContentLoaded', mount);
+  document.addEventListener('miniapp:locale-changed', mount);
+})();

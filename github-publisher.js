@@ -140,6 +140,22 @@
     return paths;
   }
 
+  async function buildI18nRuntimeAssets() {
+    const i18nResponse = await fetch('./miniapp.i18n.json', { cache: 'no-store' });
+    if (!i18nResponse.ok) throw new Error(t('githubPublisher.fileUnavailable', { path: 'miniapp.i18n.json' }));
+    const i18nConfig = JSON.parse(await i18nResponse.text());
+    const sourceLocale = i18nConfig.sourceLocale || 'en';
+    const catalogResponse = await fetch(`./locales/${sourceLocale}.json`, { cache: 'no-store' });
+    if (!catalogResponse.ok) throw new Error(t('githubPublisher.fileUnavailable', { path: `locales/${sourceLocale}.json` }));
+    const catalogText = await catalogResponse.text();
+    const manifest = { version: 1, sourceLocale, availableLocales: [sourceLocale] };
+    const encoder = new TextEncoder();
+    return [
+      { path: '_miniapp/i18n/manifest.json', content: encodeBase64(encoder.encode(JSON.stringify(manifest, null, 2))) },
+      { path: `_miniapp/i18n/${sourceLocale}.json`, content: encodeBase64(encoder.encode(catalogText)) }
+    ];
+  }
+
   async function readAppFiles() {
     await validateAppFiles();
     const files = [];
@@ -150,6 +166,7 @@
       files.push({ path, content: encodeBase64(await response.arrayBuffer()) });
       if (publisher.progress) publisher.progress.querySelector('span').style.width = `${Math.round(((index + 1) / APP_FILES.length) * 45)}%`;
     }
+    files.push(...await buildI18nRuntimeAssets());
     return files;
   }
 

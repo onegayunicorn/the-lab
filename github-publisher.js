@@ -148,7 +148,7 @@
     const catalogResponse = await fetch(`./locales/${sourceLocale}.json`, { cache: 'no-store' });
     if (!catalogResponse.ok) throw new Error(t('githubPublisher.fileUnavailable', { path: `locales/${sourceLocale}.json` }));
     const catalogText = await catalogResponse.text();
-    const manifest = { version: 1, sourceLocale, availableLocales: [sourceLocale] };
+    const manifest = { version: 1, sourceLocale };
     const encoder = new TextEncoder();
     return [
       { path: '_miniapp/i18n/manifest.json', content: encodeBase64(encoder.encode(JSON.stringify(manifest, null, 2))) },

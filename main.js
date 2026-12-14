@@ -308,7 +308,7 @@
     const passed = state.lastTests.filter((test) => test.passed).length; setText('test-summary', t(passed === state.lastTests.length ? 'diagnostics.allPassed' : 'diagnostics.someFailed', { passed, total: state.lastTests.length })); renderVariables(); addLog('logs.testsRun', passed === state.lastTests.length ? 'logs.nominal' : 'logs.error');
   }
 
-  function runOperations() { if (!state.quantum.initialized) { quantumFeedback('quantum.initializeFirst'); return; } applyCnot(0, 1); applyCnot(1, 0); quantumFeedback('quantum.operationsComplete'); addLog('logs.operationsRun', 'logs.nominal'); runAllTests(); }
+  function runOperations() { if (!state.quantum.initialized) initializeCircuit(); applyCnot(0, 1); applyCnot(1, 0); quantumFeedback('quantum.operationsComplete'); addLog('logs.operationsRun', 'logs.nominal'); runAllTests(); }
 
   function healthUrl() { const input = el('telemetry-endpoint').value.trim(); const url = new URL(input || '/health', window.location.href); if (url.pathname.endsWith('/api/telemetry/current')) url.pathname = '/health'; return url.href; }
   async function checkHealth() { try { const response = await fetch(healthUrl(), { headers: { Accept: 'application/json' } }); if (!response.ok) throw new Error('HTTP'); const health = await response.json(); updateConnectionUi('connected', t('integration.healthOk', { status: health.status || 'healthy' })); addLog('logs.healthCheck', 'logs.nominal'); } catch (error) { updateConnectionUi('error', 'integration.healthFailed', true); feedback('feedback.healthFailed'); addLog('logs.sourceError', 'logs.error'); } }

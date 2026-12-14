@@ -1,4 +1,4 @@
-const CACHE_NAME = 'nova-spire-shell-v9';
+const CACHE_NAME = 'nova-spire-shell-v10';
 const APP_SHELL = [
   './',
   './index.html',

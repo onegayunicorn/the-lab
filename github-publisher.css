@@ -19,6 +19,18 @@
 .github-publisher-status { max-width: 26ch; color: var(--gh-muted); font: .63rem/1.35 'DM Mono','Geist Mono',ui-monospace,monospace; }
 .github-publisher-status.success { color: var(--gh-green); }
 .github-publisher-status.error { color: var(--gh-red); }
+.github-publisher-status.is-success { color: var(--gh-green); }
+.github-publisher-status.is-error { color: var(--gh-red); }
+.github-publisher-status.is-warning { color: var(--gh-amber); }
+.settings-github-profile { display: flex; margin-top: .85rem; }
+.github-profile-link { display: inline-flex; align-items: center; gap: .6rem; min-height: 44px; padding: .45rem .7rem; border: 1px solid var(--gh-line); border-radius: .5rem; background: var(--gh-panel); color: var(--gh-text); text-decoration: none; transition: border-color .15s ease, background .15s ease; }
+.github-profile-link:hover { border-color: var(--gh-cyan); background: var(--gh-panel-high); }
+.github-profile-link:focus-visible { outline: 2px solid var(--gh-cyan); outline-offset: 2px; }
+.github-profile-emblem { display: inline-flex; width: 30px; height: 30px; align-items: center; justify-content: center; border-radius: .4rem; background: var(--gh-panel-high); color: var(--gh-cyan); }
+.github-profile-emblem svg { width: 18px; height: 18px; fill: currentColor; }
+.github-profile-copy { display: grid; gap: .1rem; }
+.github-profile-copy strong { color: var(--gh-text); font: 600 .72rem/1.2 'DM Mono','Geist Mono',ui-monospace,monospace; letter-spacing: .03em; }
+.github-profile-copy small { color: var(--gh-muted); font: .62rem/1.3 'DM Mono','Geist Mono',ui-monospace,monospace; letter-spacing: .05em; text-transform: uppercase; }
 .github-publisher-dialog { width: min(560px, calc(100vw - 2rem)); max-height: min(760px, calc(100vh - 2rem)); padding: 0; border: 1px solid var(--gh-line); border-radius: .8rem; background: var(--gh-bg); color: var(--gh-text); box-shadow: 0 24px 80px rgba(0,0,0,.45); }
 .github-publisher-dialog::backdrop { background: rgba(2,8,12,.76); backdrop-filter: blur(3px); }
 .github-publisher-dialog[open] { animation: gh-dialog-in .18s ease-out; }

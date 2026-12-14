@@ -1,4 +1,4 @@
-const CACHE_NAME = 'nova-spire-shell-v1';
+const CACHE_NAME = 'nova-spire-shell-v7';
 const APP_SHELL = [
   './',
   './index.html',
@@ -10,6 +10,8 @@ const APP_SHELL = [
   './nova-spire.css',
   './settings.css',
   './main.js',
+  './ledger.js',
+  './ledger-ui.js',
   './settings.js',
   './state-transition.js',
   './oscillator.js',
@@ -43,9 +45,11 @@ self.addEventListener('fetch', event => {
   if (event.request.method !== 'GET' || new URL(event.request.url).origin !== self.location.origin) return;
   event.respondWith(
     caches.match(event.request).then(cached => cached || fetch(event.request).then(response => {
-      const copy = response.clone();
-      caches.open(CACHE_NAME).then(cache => cache.put(event.request, copy)).catch(() => {});
+      if (response.ok) {
+        const copy = response.clone();
+        caches.open(CACHE_NAME).then(cache => cache.put(event.request, copy)).catch(() => {});
+      }
       return response;
-    }).catch(() => caches.match('./index.html')))
+    }).catch(() => event.request.mode === 'navigate' ? caches.match('./index.html') : new Response('', { status: 503, statusText: 'Offline' })))
   );
 });

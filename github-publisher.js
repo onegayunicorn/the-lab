@@ -8,9 +8,9 @@
     'icon.svg', 'index.html', 'locales/en.json', 'manifest.webmanifest', 'miniapp.i18n.json',
     'main.js', 'styles.css', 'state-transition.css', 'state-transition.js', 'oscillator.css', 'oscillator.js',
     'sim-brain.css', 'sim-brain.js', 'sim-workbench.css', 'sim-workbench.js', 'nova-spire.css', 'nova-spire.js',
-    'settings.css', 'settings.js', 'sw.js', 'vector_tracker_server.js', 'vector_tracker_server.py', 'github-publisher.css', 'github-publisher.js'
+    'settings.css', 'settings.js', 'sw.js', 'ledger.js', 'ledger-ui.js', 'vector_tracker_server.js', 'vector_tracker_server.py', 'github-publisher.css', 'github-publisher.js'
   ];
-  const publisher = { token: '', user: null, busy: false, dialog: null, output: null, progress: null, status: null };
+  const publisher = { token: '', user: null, busy: false, dialog: null, output: null, progress: null, status: null, validated: false };
   const $ = (id) => document.getElementById(id);
   const safeText = (value) => String(value ?? '').replace(/\s+/g, ' ').trim();
 
@@ -36,7 +36,10 @@
   function setStatus(message, tone = '') {
     if (!publisher.status) return;
     publisher.status.textContent = message;
-    publisher.status.className = `github-publisher-status${tone ? ` ${tone}` : ''}`;
+    publisher.status.classList.remove('is-success', 'is-error', 'is-warning');
+    if (tone === 'success') publisher.status.classList.add('is-success');
+    else if (tone === 'error') publisher.status.classList.add('is-error');
+    else if (tone === 'warning') publisher.status.classList.add('is-warning');
   }
 
   function setBusy(busy) {
@@ -98,7 +101,47 @@
     return btoa(binary);
   }
 
+  function isLocalAsset(value) {
+    return value && !value.startsWith('#') && !/^(https?:|data:|mailto:|javascript:|\/)/i.test(value);
+  }
+
+  function referencedAssets(html) {
+    const assets = new Set();
+    const pattern = /(?:src|href)=["']([^"']+)["']/gi;
+    let match;
+    while ((match = pattern.exec(html))) if (isLocalAsset(match[1])) assets.add(match[1].split('#')[0].split('?')[0].replace(/^\.\//, ''));
+    return [...assets];
+  }
+
+  async function validateAppFiles() {
+    const paths = [...new Set(APP_FILES)];
+    if (paths.some((path) => !/^[A-Za-z0-9._/-]+$/.test(path) || path.includes('..'))) throw new Error(t('githubPublisher.invalidFileList'));
+    const responses = await Promise.all(paths.map(async (path) => {
+      const response = await fetch(`./${path}`, { cache: 'no-store' });
+      return { path, response };
+    }));
+    const missing = responses.filter(({ response }) => !response.ok).map(({ path }) => path);
+    if (missing.length) throw new Error(t('githubPublisher.fileUnavailable', { path: missing.join(', ') }));
+    const listed = new Set(paths);
+    const htmlReferences = [];
+    for (const item of responses.filter(({ path }) => path.endsWith('.html'))) htmlReferences.push(...referencedAssets(await item.response.clone().text()));
+    // Ignore platform-managed runtime paths (injected into served HTML under _miniapp/); they are not app files to commit.
+    const missingReferences = [...new Set(htmlReferences)].filter((path) => !listed.has(path) && !path.replace(/^\.\//, '').startsWith('_miniapp/'));
+    if (missingReferences.length) throw new Error(t('githubPublisher.referenceUnavailable', { path: missingReferences.join(', ') }));
+    for (const { path, response } of responses) {
+      const text = await response.clone().text();
+      if (!text.trim()) throw new Error(t('githubPublisher.emptyFile', { path }));
+      if (path.endsWith('.json')) {
+        try { JSON.parse(text); } catch (error) { throw new Error(t('githubPublisher.invalidJson', { path })); }
+      }
+      // Do not eval downloaded JavaScript: restrictive iframe CSPs may block it. Client scripts are parsed at app boot; server assets are checked for availability and non-empty content here.
+    }
+    publisher.validated = true;
+    return paths;
+  }
+
   async function readAppFiles() {
+    await validateAppFiles();
     const files = [];
     for (let index = 0; index < APP_FILES.length; index += 1) {
       const path = APP_FILES[index];
@@ -129,6 +172,8 @@
       const tree = await githubRequest(`${repo.base}/git/trees`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ base_tree: parentCommit.tree.sha, tree: entries }) });
       const commit = await githubRequest(`${repo.base}/git/commits`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ message: t('githubPublisher.commitMessage'), tree: tree.sha, parents: [parentSha] }) });
       await githubRequest(`${repo.base}/git/refs/heads/${encodeURIComponent(repo.branch)}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sha: commit.sha, force: false }) });
+      const verifiedRef = await githubRequest(`${repo.base}/git/ref/heads/${encodeURIComponent(repo.branch)}`);
+      if (verifiedRef.object?.sha !== commit.sha) throw new Error(t('githubPublisher.pushUnverified'));
       if (publisher.progress) publisher.progress.querySelector('span').style.width = '100%';
       setOutput(t('githubPublisher.commitSuccess', { repo: `${repo.owner}/${repo.repo}`, branch: repo.branch }), 'success');
       setStatus(t('githubPublisher.published'), 'success');
@@ -141,6 +186,7 @@
     setBusy(true); setOutput(t('githubPublisher.pagesChecking'));
     try {
       const repo = repoParts();
+      await validateAppFiles();
       let pages;
       try { pages = await githubRequest(`${repo.base}/pages`); } catch (error) {
         if (error.status !== 404) throw error;
@@ -170,32 +216,59 @@
   }
 
   function mountSettings() {
-    const openButton = $('settings-github-open');
-    const pagesButton = $('settings-github-pages');
-    if (openButton && openButton.dataset.githubPublisherMounted !== 'true') {
-      openButton.dataset.githubPublisherMounted = 'true';
-      openButton.addEventListener('click', () => openPublisher(false));
-    }
-    if (pagesButton && pagesButton.dataset.githubPublisherMounted !== 'true') {
-      pagesButton.dataset.githubPublisherMounted = 'true';
-      pagesButton.addEventListener('click', () => openPublisher(true));
-    }
+    if (document.documentElement.dataset.githubSettingsEvents === 'ready') return;
+    document.documentElement.dataset.githubSettingsEvents = 'ready';
+    document.addEventListener('settings:github-action', (event) => {
+      if (event.detail === 'pages') { openPublisher(true); return; }
+      openPublisher(false);
+      if (event.detail === 'push') {
+        if (publisher.token) void publishCommit();
+        else setOutput(t('githubPublisher.loginRequired'), 'error');
+      }
+    });
+  }
+
+  function buildProfileLink() {
+    const link = document.createElement('a');
+    link.className = 'github-profile-link';
+    link.href = 'https://github.com/onegayunicorn';
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.setAttribute('aria-label', t('novaSpire.githubAria'));
+    const emblem = document.createElement('span');
+    emblem.className = 'github-profile-emblem';
+    emblem.setAttribute('aria-hidden', 'true');
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('role', 'presentation');
+    const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    path.setAttribute('d', 'M12 2.2a9.8 9.8 0 0 0-3.1 19.1c.5.1.7-.2.7-.5v-1.8c-2.8.6-3.4-1.2-3.4-1.2-.5-1.2-1.1-1.5-1.1-1.5-.9-.6.1-.6.1-.6 1 0 1.5 1 1.5 1 .9 1.5 2.3 1.1 2.9.8.1-.6.3-1.1.6-1.3-2.2-.3-4.5-1.1-4.5-4.9 0-1.1.4-2 1-2.7-.1-.3-.4-1.3.1-2.7 0 0 .8-.3 2.7 1a9.3 9.3 0 0 1 4.9 0c1.9-1.3 2.7-1 2.7-1 .5 1.4.2 2.4.1 2.7.7.7 1 1.6 1 2.7 0 3.8-2.3 4.6-4.5 4.9.3.3.6 1 .6 1.9v2.8c0 .3.2.6.7.5A9.8 9.8 0 0 0 12 2.2Z');
+    svg.append(path);
+    emblem.append(svg);
+    const copy = document.createElement('span');
+    copy.className = 'github-profile-copy';
+    const label = document.createElement('strong');
+    label.textContent = t('novaSpire.githubLabel');
+    const tag = document.createElement('small');
+    tag.textContent = t('novaSpire.githubTag');
+    copy.append(label, tag);
+    link.append(emblem, copy);
+    return link;
+  }
+
+  function mountProfileLink() {
+    const host = $('settings-github-profile');
+    if (!host) return;
+    if (host.querySelector('.github-profile-link')) return;
+    host.append(buildProfileLink());
   }
 
   function mount() {
     loadStyles();
-    const header = document.querySelector('.nova-header');
-    if (header && !header.querySelector('[data-github-publisher-mounted]')) {
-      const actions = header.querySelector('.nova-header-actions');
-      if (actions) {
-        const wrap = document.createElement('div'); wrap.className = 'github-publisher-actions'; wrap.dataset.githubPublisherMounted = 'true';
-        const loginButton = makeButton('githubPublisher.open', 'github-publisher-open', 'primary'); const pagesButton = makeButton('githubPublisher.deployShort', 'github-publisher-pages-short', 'pages');
-        const status = document.createElement('span'); status.className = 'github-publisher-status'; status.id = 'github-publisher-status'; status.textContent = t('githubPublisher.notConnected'); publisher.status = status;
-        wrap.append(loginButton, pagesButton, status); actions.prepend(wrap);
-        loginButton.addEventListener('click', () => openPublisher(false));
-        pagesButton.addEventListener('click', () => openPublisher(true));
-      }
-    }
+    const settingsStatus = $('settings-github-feedback');
+    if (settingsStatus && !publisher.status) publisher.status = settingsStatus;
+    if (settingsStatus && !settingsStatus.textContent) settingsStatus.textContent = t('githubPublisher.notConnected');
+    mountProfileLink();
     mountSettings();
   }
 

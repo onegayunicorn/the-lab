@@ -15,6 +15,14 @@ const url = require('url');
 const fs = require('fs');
 const path = require('path');
 const { performance } = require('perf_hooks');
+const ALLOWED_ORIGINS = new Set((process.env.VECTOR_TRACKER_ALLOWED_ORIGINS || 'http://127.0.0.1:8080,http://localhost:8080').split(',').map(value => value.trim()).filter(Boolean));
+const PUBLIC_FILES = new Set([
+  'index.html', 'styles.css', 'state-transition.css', 'oscillator.css', 'sim-brain.css',
+  'sim-workbench.css', 'nova-spire.css', 'settings.css', 'main.js', 'state-transition.js',
+  'oscillator.js', 'sim-brain.js', 'sim-workbench.js', 'nova-spire.js', 'settings.js',
+  'github-publisher.js', 'github-publisher.css', 'sw.js', 'manifest.webmanifest',
+  'icon.svg', 'miniapp.i18n.json', 'locales/en.json', 'ledger.html', 'ledger.js', 'ledger-ui.js'
+]);
 
 // ==========================================
 // CANONICAL CONSTANTS
@@ -267,7 +275,7 @@ class VectorTrackerSimulator {
  * Provides REST API endpoints.
  */
 class VectorTrackerServer {
-  constructor(host = '0.0.0.0', port = 8080) {
+  constructor(host = '127.0.0.1', port = 8080) {
     this.host = host;
     this.port = port;
     this.simulator = new VectorTrackerSimulator();
@@ -280,13 +288,18 @@ class VectorTrackerServer {
   }
 
   sendJson(res, obj, statusCode = 200) {
-    res.writeHead(statusCode, {
+    const origin = res.req?.headers?.origin;
+    const headers = {
       'Content-Type': 'application/json',
       'Cache-Control': 'no-store',
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, OPTIONS',
-      'Access-Control-Allow-Headers': 'Accept, Content-Type'
-    });
+    };
+    if (ALLOWED_ORIGINS.has(origin)) {
+      headers['Access-Control-Allow-Origin'] = origin;
+      headers['Access-Control-Allow-Methods'] = 'GET, OPTIONS';
+      headers['Access-Control-Allow-Headers'] = 'Accept, Content-Type';
+      headers.Vary = 'Origin';
+    }
+    res.writeHead(statusCode, headers);
     res.end(JSON.stringify(obj));
   }
 
@@ -320,8 +333,33 @@ class VectorTrackerServer {
       '# TYPE vector_tracker_coherence gauge',
       `vector_tracker_coherence ${verification.coherence || 0}`
     ].join('\n') + '\n';
-    res.writeHead(200, { 'Content-Type': 'text/plain; version=0.0.4', 'Cache-Control': 'no-store', 'Access-Control-Allow-Origin': '*' });
+    const headers = { 'Content-Type': 'text/plain; version=0.0.4', 'Cache-Control': 'no-store' };
+    const origin = res.req?.headers?.origin;
+    if (ALLOWED_ORIGINS.has(origin)) { headers['Access-Control-Allow-Origin'] = origin; headers.Vary = 'Origin'; }
+    res.writeHead(200, headers);
     res.end(body);
+  }
+
+  oscillatorModes(base) {
+    return [[1, 1], [1, 2], [2, 2], [1, 3], [2, 3], [3, 3]].map(([n, m]) => ({ n, m, frequency_hz: Number((base * (n * n + m * m) / 5).toFixed(3)) }));
+  }
+
+  sendWav(res, frequency, duration, volume) {
+    const sampleRate = 44100;
+    const sampleCount = Math.floor(sampleRate * duration);
+    const data = Buffer.alloc(sampleCount * 2);
+    for (let index = 0; index < sampleCount; index += 1) {
+      const fade = Math.min(1, index / (sampleRate * .02), (sampleCount - index) / (sampleRate * .02));
+      data.writeInt16LE(Math.round(Math.sin(2 * Math.PI * frequency * index / sampleRate) * volume * fade * 32767), index * 2);
+    }
+    const header = Buffer.alloc(44);
+    header.write('RIFF', 0); header.writeUInt32LE(36 + data.length, 4); header.write('WAVEfmt ', 8); header.writeUInt32LE(16, 16);
+    header.writeUInt16LE(1, 20); header.writeUInt16LE(1, 22); header.writeUInt32LE(sampleRate, 24); header.writeUInt32LE(sampleRate * 2, 28);
+    header.writeUInt16LE(2, 32); header.writeUInt16LE(16, 34); header.write('data', 36); header.writeUInt32LE(data.length, 40);
+    const origin = res.req?.headers?.origin;
+    const headers = { 'Content-Type': 'audio/wav', 'Cache-Control': 'no-store' };
+    if (ALLOWED_ORIGINS.has(origin)) { headers['Access-Control-Allow-Origin'] = origin; headers.Vary = 'Origin'; }
+    res.writeHead(200, headers); res.end(Buffer.concat([header, data]));
   }
 
   handleRequest(req, res) {
@@ -333,10 +371,15 @@ class VectorTrackerServer {
       this.sendJson(res, { ok: true });
       return;
     }
+    if (req.method !== 'GET') {
+      this.sendJson(res, { error: 'method_not_allowed' }, 405);
+      return;
+    }
 
     if (pathname === '/') {
-      const dashboard = fs.existsSync(path.join(process.cwd(), 'index.html')) ? 'index.html' : 'vector-tracker-sovereign.html';
-      this.sendHtml(res, path.join(process.cwd(), dashboard));
+      const dashboard = path.join(process.cwd(), 'index.html');
+      if (!fs.existsSync(dashboard)) { this.sendJson(res, { error: 'dashboard_not_found' }, 404); return; }
+      this.sendHtml(res, dashboard);
     } else if (pathname === '/api/telemetry/current') {
       const telemetry = this.simulator.step();
       this.sendJson(res, telemetry.toDict());
@@ -359,6 +402,18 @@ class VectorTrackerServer {
       this.sendJson(res, this.circuitState());
     } else if (pathname === '/api/diagnostics') {
       this.sendJson(res, { status: 'ready', tests: ['constants', 'telemetry-alignment', 'mirror-coupling', 'cnot-truth-table'], circuit: this.circuitState() });
+    } else if (pathname === '/api/oscillator/health') {
+      this.sendJson(res, { status: 'healthy', service: 'oscillator', port: this.port, model: 'n2-plus-m2-toy-demo' });
+    } else if (pathname === '/api/oscillator/modes') {
+      const base = Math.min(2000, Math.max(1, Number(query.base || 110)));
+      if (!Number.isFinite(base)) { this.sendJson(res, { error: 'base must be numeric' }, 400); return; }
+      this.sendJson(res, this.oscillatorModes(base));
+    } else if (pathname === '/api/oscillator/wav') {
+      const frequency = Math.min(2000, Math.max(40, Number(query.hz || 220)));
+      const duration = Math.min(10, Math.max(.05, Number(query.duration || 3)));
+      const volume = Math.min(.45, Math.max(0, Number(query.volume || .3)));
+      if (![frequency, duration, volume].every(Number.isFinite)) { this.sendJson(res, { error: 'hz, duration, and volume must be numeric' }, 400); return; }
+      this.sendWav(res, frequency, duration, volume);
     } else if (pathname === '/metrics') {
       this.sendPrometheus(res);
     } else if (pathname === '/health') {
@@ -368,27 +423,18 @@ class VectorTrackerServer {
         twins: CONSTANTS.twins,
         timestamp: new Date().toISOString()
       });
-    } else if (pathname.startsWith('/static/')) {
-      const staticPath = path.join(process.cwd(), pathname);
-      fs.readFile(staticPath, (err, data) => {
-        if (err) {
-          res.writeHead(404, { 'Content-Type': 'text/plain' });
-          res.end('Static file not found');
-        } else {
-          res.writeHead(200);
-          res.end(data);
-        }
-      });
     } else {
-      const requested = path.normalize(path.join(process.cwd(), pathname));
-      const root = path.normalize(process.cwd());
-      if (requested.startsWith(root) && fs.existsSync(requested) && fs.statSync(requested).isFile()) {
-        const types = { '.css': 'text/css', '.js': 'text/javascript', '.json': 'application/json', '.html': 'text/html' };
-        res.writeHead(200, { 'Content-Type': types[path.extname(requested)] || 'application/octet-stream', 'Cache-Control': 'no-store' });
+      let relative;
+      try { relative = decodeURIComponent(pathname.replace(/^\/+/, '')); } catch (error) { relative = ''; }
+      const root = path.resolve(process.cwd());
+      const requested = path.resolve(root, relative);
+      const insideRoot = requested.startsWith(`${root}${path.sep}`);
+      if (PUBLIC_FILES.has(relative) && insideRoot && fs.existsSync(requested) && fs.statSync(requested).isFile()) {
+        const types = { '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.json': 'application/json; charset=utf-8', '.html': 'text/html; charset=utf-8', '.svg': 'image/svg+xml', '.webmanifest': 'application/manifest+json' };
+        res.writeHead(200, { 'Content-Type': types[path.extname(requested)] || 'application/octet-stream', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
         fs.createReadStream(requested).pipe(res);
       } else {
-        res.writeHead(404, { 'Content-Type': 'text/plain' });
-        res.end('Not Found');
+        this.sendJson(res, { error: 'not_found' }, 404);
       }
     }
   }
@@ -420,7 +466,7 @@ class VectorTrackerServer {
 // ==========================================
 function main() {
   const args = process.argv.slice(2);
-  let host = '0.0.0.0';
+  let host = '127.0.0.1';
   let port = 8080;
 
   for (let i = 0; i < args.length; i++) {

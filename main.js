@@ -7,7 +7,8 @@
     source: 'simulation', connection: 'local', lastLoggedSecond: -1, resumedOnVisible: false,
     data: { points: [], primary: [], mirrored: [], time: [] },
     quantum: { initialized: false, primary: [1, 0], mirrored: [1, 0], gates: [], operations: 0 },
-    lastTests: []
+    lastTests: [],
+    orbit: { yaw: 0.6, pitch: 0.38 }
   };
 
   const el = (id) => document.getElementById(id);
@@ -132,19 +133,41 @@
 
   function drawTrajectory() {
     const { width, height, ratio } = fitCanvas(trajectoryCanvas); const ctx = trajectoryCanvas.getContext('2d'); const padding = 30 * ratio; drawGrid(ctx, width, height, padding);
-    const points = state.data.points; if (!points.length) return; const maxZ = Math.max(40, ...points.map((point) => point.z));
-    const project = (point) => ({ x: width / 2 + (point.x - point.y) * 7 * ratio, y: height - padding - (point.z / maxZ) * (height - padding * 2) + (point.x + point.y) * 1.2 * ratio });
+    const points = state.data.points; if (!points.length) return;
+    const maxZ = Math.max(40, ...points.map((point) => point.z));
+    const maxXY = Math.max(20, ...points.map((point) => Math.max(Math.abs(point.x), Math.abs(point.y))));
+    const center = { x: width / 2, y: height / 2 };
+    const scale = Math.min((width - padding * 2) / (maxXY * 2.2), (height - padding * 2) / (maxZ * 1.1));
+    const cosYaw = Math.cos(state.orbit.yaw), sinYaw = Math.sin(state.orbit.yaw);
+    const cosPitch = Math.cos(state.orbit.pitch), sinPitch = Math.sin(state.orbit.pitch);
+    const project = (point) => {
+      const rotatedX = point.x * cosYaw - point.y * sinYaw;
+      const rotatedY = point.x * sinYaw + point.y * cosYaw;
+      const depth = rotatedX * sinPitch + point.z * cosPitch;
+      const screenX = center.x + rotatedX * scale;
+      const screenY = center.y - (point.z * cosPitch - rotatedX * sinPitch) * scale;
+      return { x: screenX, y: screenY, depth };
+    };
     ctx.beginPath(); points.forEach((point, index) => { const projected = project(point); if (index === 0) ctx.moveTo(projected.x, projected.y); else ctx.lineTo(projected.x, projected.y); });
     ctx.strokeStyle = colors.cyan; ctx.lineWidth = 2.5 * ratio; ctx.shadowColor = colors.cyan; ctx.shadowBlur = 10 * ratio; ctx.stroke(); ctx.shadowBlur = 0;
     const current = project(points[points.length - 1]); ctx.beginPath(); ctx.arc(current.x, current.y, 6 * ratio, 0, Math.PI * 2); ctx.fillStyle = colors.amber; ctx.fill(); ctx.strokeStyle = colors.text; ctx.lineWidth = 2 * ratio; ctx.stroke();
     ctx.fillStyle = colors.muted; ctx.font = `${10 * ratio}px DM Mono, monospace`; ctx.fillText(t('trajectory.axis'), padding, height - 10 * ratio); ctx.fillText(`${t('trajectory.altitude')} ${maxZ.toFixed(0)} km`, padding, padding - 8 * ratio); trajectoryCanvas.parentElement.classList.add('has-data');
   }
 
+  function bindOrbit() {
+    if (trajectoryCanvas.dataset.orbitBound) return; trajectoryCanvas.dataset.orbitBound = 'true';
+    let dragging = false, lastX = 0, lastY = 0;
+    trajectoryCanvas.addEventListener('pointerdown', (event) => { dragging = true; lastX = event.clientX; lastY = event.clientY; if (trajectoryCanvas.setPointerCapture) trajectoryCanvas.setPointerCapture(event.pointerId); });
+    trajectoryCanvas.addEventListener('pointermove', (event) => { if (!dragging) return; const dx = event.clientX - lastX; const dy = event.clientY - lastY; lastX = event.clientX; lastY = event.clientY; state.orbit.yaw += dx * 0.008; state.orbit.pitch = clamp(state.orbit.pitch + dy * 0.008, -1.2, 1.2); renderCharts(); });
+    const endDrag = () => { dragging = false; };
+    trajectoryCanvas.addEventListener('pointerup', endDrag); trajectoryCanvas.addEventListener('pointercancel', endDrag);
+  }
+
   function drawBell() {
     const { width, height, ratio } = fitCanvas(bellCanvas); const padding = 30 * ratio; const ctx = bellCanvas.getContext('2d'); drawGrid(ctx, width, height, padding); const count = state.data.primary.length; if (!count) return;
     const plotWidth = width - padding * 2; const plotHeight = height - padding * 2;
-    const plotLine = (values, color) => { ctx.beginPath(); values.forEach((value, index) => { const x = padding + (index / Math.max(1, values.length - 1)) * plotWidth; const y = height - padding - ((value - 0.42) / 0.5) * plotHeight; if (index === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); }); ctx.strokeStyle = color; ctx.lineWidth = 2 * ratio; ctx.stroke(); };
-    plotLine(state.data.primary, colors.cyan); plotLine(state.data.mirrored, colors.violet); ctx.fillStyle = colors.muted; ctx.font = `${10 * ratio}px DM Mono, monospace`; ctx.fillText(t('bell.axis'), padding, height - 10 * ratio); ctx.fillText(t('bell.load'), padding, padding - 8 * ratio); bellCanvas.parentElement.classList.add('has-data');
+    const plotLine = (values, color, fill) => { ctx.beginPath(); values.forEach((value, index) => { const x = padding + (index / Math.max(1, values.length - 1)) * plotWidth; const y = height - padding - ((value - 0.42) / 0.5) * plotHeight; if (index === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); }); if (fill) { ctx.lineTo(padding + plotWidth, height - padding); ctx.lineTo(padding, height - padding); ctx.closePath(); ctx.globalAlpha = 0.12; ctx.fillStyle = color; ctx.fill(); ctx.globalAlpha = 1; ctx.beginPath(); values.forEach((value, index) => { const x = padding + (index / Math.max(1, values.length - 1)) * plotWidth; const y = height - padding - ((value - 0.42) / 0.5) * plotHeight; if (index === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); }); } ctx.strokeStyle = color; ctx.lineWidth = 2 * ratio; ctx.stroke(); };
+    plotLine(state.data.primary, colors.cyan, true); plotLine(state.data.mirrored, colors.violet, true); ctx.fillStyle = colors.muted; ctx.font = `${10 * ratio}px DM Mono, monospace`; ctx.fillText(t('bell.axis'), padding, height - 10 * ratio); ctx.fillText(t('bell.load'), padding, padding - 8 * ratio); bellCanvas.parentElement.classList.add('has-data');
   }
   function renderCharts() { if (trajectoryCanvas && bellCanvas) { drawTrajectory(); drawBell(); } }
 
@@ -306,5 +329,5 @@
     document.addEventListener('visibilitychange', () => { if (document.hidden && state.active) { state.resumedOnVisible = true; emergencyStop(); feedback('feedback.pausedHidden'); } else if (!document.hidden && state.resumedOnVisible) { state.resumedOnVisible = false; feedback('feedback.resumedVisible'); } });
   }
 
-  document.addEventListener('DOMContentLoaded', () => { populateProfiles(); bindEvents(); renderSeedState(); initializeCircuit(true); addLog('logs.systemOnline', 'logs.ready'); addLog('logs.dashboardReady', 'logs.standby'); runAllTests(); void loadSettings(); });
+  document.addEventListener('DOMContentLoaded', () => { populateProfiles(); bindEvents(); bindOrbit(); renderSeedState(); initializeCircuit(true); addLog('logs.systemOnline', 'logs.ready'); addLog('logs.dashboardReady', 'logs.standby'); runAllTests(); void loadSettings(); });
 })();

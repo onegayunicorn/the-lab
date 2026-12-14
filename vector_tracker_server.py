@@ -13,23 +13,20 @@ import json
 import time
 import math
 import logging
+import io
+import os
+import struct
+import wave
 from datetime import datetime
 from typing import Dict, List, Tuple
 from dataclasses import dataclass, asdict
 
-# Minimal imports for mobile compatibility
+# Dependencies are explicit: this server never installs packages at runtime.
 try:
     from aiohttp import web
     import numpy as np
-    from scipy.stats import pearsonr
 except ImportError:
-    print("Installing required packages...")
-    import subprocess
-    subprocess.check_call(['pip', 'install', '--break-system-packages', 
-                          'aiohttp', 'numpy', 'scipy'])
-    from aiohttp import web
-    import numpy as np
-    from scipy.stats import pearsonr
+    raise SystemExit('Missing dependencies. Install aiohttp and numpy in your environment, then run this server again.')
 
 # Configure logging
 logging.basicConfig(
@@ -37,6 +34,7 @@ logging.basicConfig(
     format='%(asctime)s | %(levelname)s | %(message)s'
 )
 logger = logging.getLogger(__name__)
+ALLOWED_ORIGINS = {origin.strip() for origin in os.environ.get('VECTOR_TRACKER_ALLOWED_ORIGINS', 'http://127.0.0.1:8080,http://localhost:8080').split(',') if origin.strip()}
 
 @web.middleware
 async def cors_middleware(request, handler):
@@ -44,9 +42,12 @@ async def cors_middleware(request, handler):
         response = web.json_response({'ok': True})
     else:
         response = await handler(request)
-    response.headers['Access-Control-Allow-Origin'] = '*'
-    response.headers['Access-Control-Allow-Methods'] = 'GET, OPTIONS'
-    response.headers['Access-Control-Allow-Headers'] = 'Accept, Content-Type'
+    origin = request.headers.get('Origin')
+    if origin in ALLOWED_ORIGINS:
+        response.headers['Access-Control-Allow-Origin'] = origin
+        response.headers['Access-Control-Allow-Methods'] = 'GET, OPTIONS'
+        response.headers['Access-Control-Allow-Headers'] = 'Accept, Content-Type'
+        response.headers['Vary'] = 'Origin'
     response.headers['Cache-Control'] = 'no-store'
     return response
 
@@ -67,6 +68,15 @@ DATA_SOURCES = [
     {'id': 'node-server', 'type': 'api', 'endpoint': '/api/telemetry/current', 'label': 'Node server / current'},
     {'id': 'python-server', 'type': 'api', 'endpoint': '/api/telemetry/current', 'label': 'Python server / current'}
 ]
+
+PUBLIC_FILES = (
+    'index.html', 'styles.css', 'state-transition.css', 'oscillator.css',
+    'sim-brain.css', 'sim-workbench.css', 'nova-spire.css', 'settings.css',
+    'main.js', 'state-transition.js', 'oscillator.js', 'sim-brain.js',
+    'sim-workbench.js', 'nova-spire.js', 'settings.js', 'github-publisher.js',
+    'github-publisher.css', 'sw.js', 'manifest.webmanifest', 'icon.svg',
+    'miniapp.i18n.json', 'locales/en.json', 'ledger.html', 'ledger.js', 'ledger-ui.js'
+)
 
 @dataclass
 class TelemetryPoint:
@@ -113,8 +123,14 @@ class QuantumVerificationEngine:
             return CONSTANTS['coherence']
         
         try:
-            correlation, _ = pearsonr(self.primary_buffer, self.mirrored_buffer)
-            return float(correlation)
+            count = len(self.primary_buffer)
+            mean_primary = sum(self.primary_buffer) / count
+            mean_mirrored = sum(self.mirrored_buffer) / count
+            numerator = sum((a - mean_primary) * (b - mean_mirrored) for a, b in zip(self.primary_buffer, self.mirrored_buffer))
+            primary_variance = sum((a - mean_primary) ** 2 for a in self.primary_buffer)
+            mirrored_variance = sum((b - mean_mirrored) ** 2 for b in self.mirrored_buffer)
+            denominator = math.sqrt(primary_variance * mirrored_variance)
+            return float(numerator / denominator) if denominator else CONSTANTS['coherence']
         except:
             return CONSTANTS['coherence']
     
@@ -274,7 +290,7 @@ class VectorTrackerServer:
     Provides REST API and WebSocket streaming.
     """
     
-    def __init__(self, host: str = '0.0.0.0', port: int = 8080):
+    def __init__(self, host: str = '127.0.0.1', port: int = 8080):
         self.host = host
         self.port = port
         self.app = web.Application(middlewares=[cors_middleware])
@@ -296,15 +312,58 @@ class VectorTrackerServer:
         self.app.router.add_get('/api/sources', self.handle_sources)
         self.app.router.add_get('/api/quantum/circuit', self.handle_circuit)
         self.app.router.add_get('/api/diagnostics', self.handle_diagnostics)
+        self.app.router.add_get('/api/oscillator/health', self.handle_oscillator_health)
+        self.app.router.add_get('/api/oscillator/modes', self.handle_oscillator_modes)
+        self.app.router.add_get('/api/oscillator/wav', self.handle_oscillator_wav)
         self.app.router.add_get('/health', self.handle_health)
         self.app.router.add_get('/metrics', self.handle_metrics)
-        self.app.router.add_static('/static', './static')
-        self.app.router.add_static('/', '.', show_index=False)
+        for filename in PUBLIC_FILES:
+            self.app.router.add_get('/' + filename, lambda request, asset=filename: self.handle_public_asset(request, asset))
+
+    async def handle_public_asset(self, request, filename):
+        root = os.path.realpath(os.getcwd())
+        asset = os.path.realpath(os.path.join(root, filename))
+        if os.path.commonpath((root, asset)) != root or not os.path.isfile(asset):
+            raise web.HTTPNotFound()
+        return web.FileResponse(asset, headers={'Cache-Control': 'no-store'})
+
+    @staticmethod
+    def oscillator_modes(base: float) -> List[Dict]:
+        return [{'n': n, 'm': m, 'frequency_hz': round(base * (n * n + m * m) / 5, 3)} for n, m in [(1, 1), (1, 2), (2, 2), (1, 3), (2, 3), (3, 3)]]
+
+    async def handle_oscillator_health(self, request):
+        return web.json_response({'status': 'healthy', 'service': 'oscillator', 'port': self.port, 'model': 'n2-plus-m2-toy-demo'})
+
+    async def handle_oscillator_modes(self, request):
+        try:
+            base = min(2000.0, max(1.0, float(request.query.get('base', '110'))))
+        except ValueError:
+            return web.json_response({'error': 'base must be numeric'}, status=400)
+        return web.json_response(self.oscillator_modes(base))
+
+    async def handle_oscillator_wav(self, request):
+        try:
+            frequency = min(2000.0, max(40.0, float(request.query.get('hz', '220'))))
+            duration = min(10.0, max(.05, float(request.query.get('duration', '3'))))
+            volume = min(.45, max(0.0, float(request.query.get('volume', '.3'))))
+        except ValueError:
+            return web.json_response({'error': 'hz, duration, and volume must be numeric'}, status=400)
+        sample_rate = 44100
+        samples = bytearray()
+        for index in range(int(sample_rate * duration)):
+            fade = min(1.0, index / (sample_rate * .02), (sample_rate * duration - index) / (sample_rate * .02))
+            samples.extend(struct.pack('<h', int(math.sin(2 * math.pi * frequency * index / sample_rate) * volume * fade * 32767)))
+        output = io.BytesIO()
+        with wave.open(output, 'wb') as wav_file:
+            wav_file.setnchannels(1); wav_file.setsampwidth(2); wav_file.setframerate(sample_rate); wav_file.writeframes(samples)
+        return web.Response(body=output.getvalue(), content_type='audio/wav', headers={'Cache-Control': 'no-store'})
     
     async def handle_index(self, request):
         """Serve main dashboard"""
         import os
-        dashboard = './index.html' if os.path.exists('./index.html') else './vector-tracker-sovereign.html'
+        dashboard = os.path.join(os.getcwd(), 'index.html')
+        if not os.path.isfile(dashboard):
+            raise web.HTTPNotFound(text='Dashboard not found: index.html')
         return web.FileResponse(dashboard)
     
     async def handle_current_telemetry(self, request):
@@ -360,7 +419,7 @@ class VectorTrackerServer:
         state = self.simulator.get_current_state()
         telemetry = state.get('telemetry', {})
         verification = state.get('verification', {})
-        body = '\\n'.join([
+        body = '\n'.join([
             '# HELP vector_tracker_lv_stab Load stability',
             '# TYPE vector_tracker_lv_stab gauge',
             f"vector_tracker_lv_stab {telemetry.get('lv_stab', 0)}",
@@ -411,8 +470,8 @@ def main():
     )
     parser.add_argument(
         '--host',
-        default='0.0.0.0',
-        help='Host to bind to (default: 0.0.0.0)'
+        default='127.0.0.1',
+        help='Host to bind to (default: 127.0.0.1; use an explicit trusted interface to expose it)'
     )
     parser.add_argument(
         '--port',

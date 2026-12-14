@@ -167,6 +167,7 @@
       if (publisher.progress) publisher.progress.querySelector('span').style.width = `${Math.round(((index + 1) / APP_FILES.length) * 45)}%`;
     }
     files.push(...await buildI18nRuntimeAssets());
+    files.push({ path: '.nojekyll', content: encodeBase64(new TextEncoder().encode('')) });
     return files;
   }
 

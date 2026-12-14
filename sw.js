@@ -1,4 +1,4 @@
-const CACHE_NAME = 'nova-spire-shell-v8';
+const CACHE_NAME = 'nova-spire-shell-v9';
 const APP_SHELL = [
   './',
   './index.html',
@@ -21,6 +21,8 @@ const APP_SHELL = [
   './github-publisher.js',
   './github-publisher.css',
   './locales/en.json',
+  './_miniapp/i18n/manifest.json',
+  './_miniapp/i18n/en.json',
   './manifest.webmanifest',
   './icon.svg'
 ];
